@@ -215,8 +215,7 @@ class SettingsTest(unittest.TestCase):
                 patch('deepshogi.loader.read_model_metadata', return_value=metadata), \
                 patch('deepshogi.loader.Processor') as processor:
             with loader.open_processor(
-                    'model.ep', gpus=[-1], threads_per_gpu=1, backend='aoti', fp16=True,
-                    batch_size=8):
+                    'model.ep', gpus=[-1], threads_per_gpu=1, fp16=True, batch_size=8):
                 pass
             self.assertEqual(compile_model.call_args.kwargs, {
                 'backend': 'aoti', 'gpu': -1, 'fp16': True, 'batch_size': 8})

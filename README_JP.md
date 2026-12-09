@@ -121,8 +121,8 @@ python src/run.py --help
 python src/compile.py <exported-program-file> <pt2-file>
 ```
 
-バックエンドはオプション`--backend`（`auto`・`aoti`・`tensorrt`）で選択します。
-`auto`（デフォルト）の場合、NVIDIA CUDAのGPUを搭載したLinux環境でTorch-TensorRTを使用できればTensorRTを、それ以外ではAOTInductorを使用します。
+バックエンドはオプション`--backend`（`aoti`・`tensorrt`）で選択します。
+デフォルトはAOTInductor（`aoti`）です。`tensorrt`を使用するには、NVIDIA CUDAのGPUを搭載したLinux環境とTorch-TensorRTが必要です。
 コンパイル対象のデバイスはオプション`--gpu`で指定します（CPUは`-1`）。指定しない場合は、CUDA/ROCmのGPU 0、MPSのGPU 0、CPUの順に選択します。
 デバイスの種類・GPUランタイム・精度・バッチサイズはPT2パッケージに保存され、`src/run.py`はモデルの読み込み時にそれらを使用するため、Gokakuの起動時に指定する必要はありません。
 PT2パッケージは、コンパイルしたときと同じ種類のデバイスとランタイムでのみ使用できます。

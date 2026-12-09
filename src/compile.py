@@ -40,9 +40,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('input', type=str, help='Path to the input ExportedProgram.')
     parser.add_argument('output', type=str, help='Path to the output PT2 package.')
     parser.add_argument(
-        '--backend', choices=('auto', 'aoti', 'tensorrt'), default='auto',
-        help='Compilation backend; auto selects TensorRT when available, otherwise AOTI '
-             '(default: auto).')
+        '--backend', choices=('aoti', 'tensorrt'), default='aoti',
+        help='Compilation backend (default: aoti).')
     parser.add_argument(
         '--batch-size', type=int, default=DEFAULT_BATCH_SIZE,
         help=f'Fixed batch size (default: {DEFAULT_BATCH_SIZE}).')
@@ -67,9 +66,9 @@ def parse_args() -> argparse.Namespace:
     if args.batch_size < 1:
         parser.error('--batch-size must be positive')
 
-    if (args.backend == 'aoti'
+    if (args.backend != 'tensorrt'
             and (args.no_require_full_compilation or args.truncate_long_and_double)):
-        parser.error('TensorRT compilation options cannot be used with --backend aoti')
+        parser.error('TensorRT compilation options require --backend tensorrt')
 
     return args
 
@@ -402,67 +401,39 @@ def load_tensorrt() -> ModuleType:
         raise ImportError(f'torch_tensorrt is not available: {error}') from error
 
 
-def resolve_backend(backend: str, device: torch.device) -> str:
-    '''Determine the actual backend from the selected device and TensorRT availability.
+def check_tensorrt(device: torch.device) -> None:
+    '''Check whether TensorRT can create a PT2 on the selected device.
     Args:
-        backend (str): auto, aoti, or tensorrt.
         device (torch.device): Selected device used for conversion.
-    Returns:
-        str: aoti or tensorrt that is actually used.
     Raises:
-        ValueError: If the backend name is invalid or the TensorRT conditions are unsupported.
-        ImportError: If required features of an explicitly specified TensorRT are unavailable.
+        ValueError: If the device or OS does not support TensorRT conversion.
+        ImportError: If required features of Torch-TensorRT are unavailable.
     '''
-    # With an explicit AOTI, do not check or import TensorRT.
-    if backend == 'aoti':
-        return 'aoti'
+    # ROCm also uses the cuda device name, so distinguish it from NVIDIA CUDA by HIP info.
+    if device.type != 'cuda' or torch.version.hip is not None:
+        raise ValueError('TensorRT requires an NVIDIA CUDA GPU')
 
-    # Limit other values to automatic selection and explicit TensorRT.
-    if backend not in ('auto', 'tensorrt'):
-        raise ValueError('Expected backend auto/aoti/tensorrt')
+    # Saving AOTInductor PT2 files with Torch-TensorRT requires Linux.
+    if platform.system() != 'Linux':
+        raise ValueError('TensorRT PT2 packaging requires Linux')
 
-    # Even with automatic selection, keep the device and check whether TensorRT can create a PT2.
-    try:
-        # ROCm also uses the cuda device name, so distinguish it from NVIDIA CUDA by HIP info.
-        if device.type != 'cuda' or torch.version.hip is not None:
-            raise ValueError('TensorRT requires an NVIDIA CUDA GPU')
+    # Import only when the device and OS are supported, and get the enabled features.
+    tensorrt = load_tensorrt()
+    features = getattr(tensorrt, 'ENABLED_FEATURES', None)
 
-        # Saving AOTInductor PT2 files with Torch-TensorRT requires Linux.
-        if platform.system() != 'Linux':
-            raise ValueError('TensorRT PT2 packaging requires Linux')
+    # Check that the Dynamo frontend required to convert an ExportedProgram is enabled.
+    # Do not treat missing feature information as available.
+    if not getattr(features, 'dynamo_frontend', False):
+        raise ImportError('Torch-TensorRT Dynamo frontend is not available')
 
-        # Import only when the device and OS are supported, and get the enabled features.
-        tensorrt = load_tensorrt()
-        features = getattr(tensorrt, 'ENABLED_FEATURES', None)
+    # Inference runs from LibTorch, so require the Python-independent C++ runtime.
+    if not getattr(features, 'torch_tensorrt_runtime', False):
+        raise ImportError('Torch-TensorRT C++ runtime is not available')
 
-        # Check that the Dynamo frontend required to convert an ExportedProgram is enabled.
-        # Do not treat missing feature information as available.
-        if not getattr(features, 'dynamo_frontend', False):
-            raise ImportError('Torch-TensorRT Dynamo frontend is not available')
-
-        # Inference runs from LibTorch, so require the Python-independent C++ runtime.
-        if not getattr(features, 'torch_tensorrt_runtime', False):
-            raise ImportError('Torch-TensorRT C++ runtime is not available')
-
-        # Besides the feature flags, also check the compile and save APIs actually called.
-        if (not callable(getattr(getattr(tensorrt, 'dynamo', None), 'compile', None))
-                or not callable(getattr(tensorrt, 'save', None))):
-            raise ImportError('Torch-TensorRT Dynamo compile/save APIs are not available')
-    except (ImportError, ValueError) as error:
-        # Fall back by environment only for auto; do not cover model compilation failures.
-        if backend != 'auto':
-            raise
-
-        # Record why TensorRT is unavailable and select AOTI on the same device.
-        LOGGER.info('Backend auto: selected aoti on %s; TensorRT unavailable: %s', device, error)
-        return 'aoti'
-
-    # Prefer TensorRT in NVIDIA CUDA environments where the required features are available.
-    if backend == 'auto':
-        LOGGER.info('Backend auto: selected tensorrt on %s', device)
-
-    # For both auto and explicit selection, return the backend confirmed to be available.
-    return 'tensorrt'
+    # Besides the feature flags, also check the compile and save APIs actually called.
+    if (not callable(getattr(getattr(tensorrt, 'dynamo', None), 'compile', None))
+            or not callable(getattr(tensorrt, 'save', None))):
+        raise ImportError('Torch-TensorRT Dynamo compile/save APIs are not available')
 
 
 def save_aoti_model(
@@ -526,7 +497,7 @@ def save_compiled_model(
     input_path: str | Path,
     output_path: str | Path,
     *,
-    backend: str = 'auto',
+    backend: str = 'aoti',
     gpu: int | None = None,
     fp16: bool = False,
     batch_size: int = DEFAULT_BATCH_SIZE,
@@ -537,7 +508,7 @@ def save_compiled_model(
     Args:
         input_path (str | Path): Path to the input ExportedProgram.
         output_path (str | Path): Path to the output PT2 package.
-        backend (str): auto for automatic selection, aoti, or tensorrt.
+        backend (str): aoti or tensorrt.
         gpu (int | None): -1 for the CPU, a GPU index, or None for automatic selection.
         fp16 (bool): True to compile with FP16.
         batch_size (int): Fixed batch size of at least one.
@@ -545,6 +516,7 @@ def save_compiled_model(
         truncate_long_and_double (bool): True to convert float64 to float32 with TensorRT.
     Raises:
         ValueError: If the backend, device, or conversion conditions are unsupported.
+        ImportError: If required Torch-TensorRT features are unavailable with tensorrt.
         FileExistsError: If the output file already exists.
         FileNotFoundError: If the input file or output directory does not exist.
     '''
@@ -560,23 +532,25 @@ def save_compiled_model(
         raise FileNotFoundError(source_path)
     elif not destination_path.parent.is_dir():
         raise FileNotFoundError(destination_path.parent)
-    elif backend not in ('auto', 'aoti', 'tensorrt') or batch_size < 1:
-        raise ValueError('Expected backend auto/aoti/tensorrt and a positive batch size')
+    elif backend not in ('aoti', 'tensorrt') or batch_size < 1:
+        raise ValueError('Expected backend aoti/tensorrt and a positive batch size')
 
-    # Determine the device first, then select a backend available in that environment.
+    # Do not silently ignore TensorRT-specific options with a backend other than TensorRT.
+    if backend != 'tensorrt' and (not require_full_compilation or truncate_long_and_double):
+        raise ValueError('TensorRT compilation options require backend tensorrt')
+
+    # Determine the device, and with TensorRT check that it can convert in that environment.
     device = resolve_device(gpu)
-    resolved_backend = resolve_backend(backend, device)
 
-    # Even when auto selects AOTI, do not silently ignore TensorRT-specific options.
-    if resolved_backend == 'aoti' and (not require_full_compilation or truncate_long_and_double):
-        raise ValueError('TensorRT compilation options cannot be used with backend aoti')
+    if backend == 'tensorrt':
+        check_tensorrt(device)
 
     # Determine the data type used for compilation.
     dtype = torch.float16 if fp16 else torch.float32
 
     # Log the compilation settings.
     LOGGER.info('Compile: backend=%s, device=%s, dtype=%s, batch=%d',
-                resolved_backend, device, dtype, batch_size)
+                backend, device, dtype, batch_size)
 
     # Apply the GPU selection to input preparation, building, and saving.
     device_context: torch.cuda.device | nullcontext[None] = (
@@ -586,14 +560,14 @@ def save_compiled_model(
         exported, source_metadata = load_exported_model(source_path)
         prepared, inputs = prepare_exported_model(
             exported, batch_size=batch_size, device=device, dtype=dtype)
-        metadata = create_metadata(resolved_backend, device, dtype, batch_size, source_metadata)
+        metadata = create_metadata(backend, device, dtype, batch_size, source_metadata)
 
         # Create the .pt2 in the OS temporary directory so that no work files remain in the
         # data directory.
         with tempfile.TemporaryDirectory(prefix='compile_') as directory:
             staged_path = Path(directory) / 'model.pt2'
 
-            if resolved_backend == 'aoti':
+            if backend == 'aoti':
                 save_aoti_model(staged_path, prepared, metadata)
             else:
                 save_tensorrt_package(

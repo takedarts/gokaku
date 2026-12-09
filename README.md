@@ -123,8 +123,8 @@ You can compile an ExportedProgram model into a PT2 package for the execution de
 python src/compile.py <exported-program-file> <pt2-file>
 ```
 
-The backend is selected with the `--backend` option (`auto`, `aoti`, or `tensorrt`).
-With `auto` (the default), TensorRT is used when Torch-TensorRT is available on Linux with an NVIDIA CUDA GPU; otherwise AOTInductor is used.
+The backend is selected with the `--backend` option (`aoti` or `tensorrt`).
+By default, AOTInductor (`aoti`) is used. `tensorrt` requires Torch-TensorRT on Linux with an NVIDIA CUDA GPU.
 The target device is selected with the `--gpu` option (`-1` for the CPU); by default, CUDA/ROCm GPU 0, MPS GPU 0, or the CPU is used in this order.
 The device type, GPU runtime, precision, and batch size are stored in the PT2 package, and `src/run.py` reads them when loading the model, so you do not need to specify them when launching Gokaku.
 A PT2 package can only be used on the same kind of device and runtime as the one it was compiled for.

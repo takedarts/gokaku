@@ -121,21 +121,19 @@ def open_processor(
     gpus: Sequence[int] | None = None,
     threads_per_gpu: int = DEFAULT_THREADS_PER_GPU,
     cache_size: int = 0,
-    backend: str = 'auto',
     fp16: bool = False,
     batch_size: int = DEFAULT_BATCH_SIZE,
 ) -> Generator[Processor, None, None]:
     '''Load the specified model and yield the processor after deleting the temporary PT2.
 
-    An EP is compiled into a temporary PT2 on the first device and loaded onto all devices.
-    backend, fp16, and batch_size are used only to compile an EP; a PT2 uses its stored conditions.
+    An EP is compiled into a temporary AOTI PT2 on the first device and loaded onto all devices.
+    fp16 and batch_size are used only to compile an EP; a PT2 uses its stored conditions.
 
     Args:
         model (str | Path): Path to an EP or a compiled PT2.
         gpus (Sequence[int] | None): GPU IDs in the specified order. -1 is the CPU, None is auto.
         threads_per_gpu (int): Number of inference threads per device.
         cache_size (int): Capacity of the evaluation result cache.
-        backend (str): auto, aoti, or tensorrt used to compile an EP.
         fp16 (bool): True to compile an EP with FP16.
         batch_size (int): Fixed batch size used to compile an EP.
     Yields:
@@ -157,7 +155,7 @@ def open_processor(
             directory = stack.enter_context(TemporaryDirectory(prefix='deepshogi_model_'))
             package = Path(directory) / 'model.pt2'
             save_compiled_model(
-                path, package, backend=backend, gpu=gpus[0], fp16=fp16, batch_size=batch_size)
+                path, package, backend='aoti', gpu=gpus[0], fp16=fp16, batch_size=batch_size)
             path = package
 
         # Initialize the processor with the precision and batch size recorded in the PT2.

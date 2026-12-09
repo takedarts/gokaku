@@ -254,20 +254,16 @@ class CompileSettingsTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 compiler.resolve_device(2)
 
-    def test_resolve_backend(self) -> None:
-        '''Fall back to AOTI only for auto and use TensorRT when available; return None.'''
+    def test_check_tensorrt(self) -> None:
+        '''Accept only devices and packages that can create a TensorRT PT2; return None.'''
         cpu = torch.device('cpu')
         cuda = torch.device('cuda', 0)
 
-        # Explicit AOTI never imports TensorRT, and auto falls back on unsupported devices.
+        # Reject non-CUDA devices before importing TensorRT.
         with patch.object(compiler, 'load_tensorrt') as load:
-            self.assertEqual(compiler.resolve_backend('aoti', cuda), 'aoti')
-            self.assertEqual(compiler.resolve_backend('auto', cpu), 'aoti')
+            with self.assertRaises(ValueError):
+                compiler.check_tensorrt(cpu)
             load.assert_not_called()
-        with self.assertRaises(ValueError):
-            compiler.resolve_backend('tensorrt', cpu)
-        with self.assertRaises(ValueError):
-            compiler.resolve_backend('unknown', cpu)
 
         # Require the Dynamo frontend, the C++ runtime, and the compile/save APIs.
         complete = Mock()
@@ -279,17 +275,24 @@ class CompileSettingsTest(unittest.TestCase):
         with patch.object(torch.version, 'hip', None), \
                 patch.object(compiler.platform, 'system', return_value='Linux'):
             with patch.object(compiler, 'load_tensorrt', return_value=complete):
-                self.assertEqual(compiler.resolve_backend('auto', cuda), 'tensorrt')
-                self.assertEqual(compiler.resolve_backend('tensorrt', cuda), 'tensorrt')
+                compiler.check_tensorrt(cuda)
             with patch.object(compiler, 'load_tensorrt', return_value=incomplete):
-                self.assertEqual(compiler.resolve_backend('auto', cuda), 'aoti')
                 with self.assertRaises(ImportError):
-                    compiler.resolve_backend('tensorrt', cuda)
+                    compiler.check_tensorrt(cuda)
+
+        # Reject operating systems other than Linux before importing TensorRT.
+        with patch.object(torch.version, 'hip', None), \
+                patch.object(compiler.platform, 'system', return_value='Darwin'), \
+                patch.object(compiler, 'load_tensorrt') as load:
+            with self.assertRaises(ValueError):
+                compiler.check_tensorrt(cuda)
+            load.assert_not_called()
 
         # Distinguish ROCm from NVIDIA CUDA even though both use the cuda device name.
         with patch.object(torch.version, 'hip', '7'), \
                 patch.object(compiler.platform, 'system', return_value='Linux'):
-            self.assertEqual(compiler.resolve_backend('auto', cuda), 'aoti')
+            with self.assertRaises(ValueError):
+                compiler.check_tensorrt(cuda)
 
     def test_create_metadata(self) -> None:
         '''Record the actual conditions and the GPU runtime as strings; return None.'''
@@ -336,19 +339,24 @@ class CompileSettingsTest(unittest.TestCase):
             output = directory / 'model.pt2'
             save_exported_probe(source, EchoModel(), 2)
 
-            # Reject identical paths, missing inputs, and TensorRT options for AOTI.
+            # Reject identical paths, missing inputs, the removed auto backend, and TensorRT
+            # options for AOTI.
             with self.assertRaises(ValueError):
                 compiler.save_compiled_model(source, source, gpu=-1)
             with self.assertRaises(FileNotFoundError):
                 compiler.save_compiled_model(directory / 'missing.ep', output, gpu=-1)
             with self.assertRaises(ValueError):
                 compiler.save_compiled_model(
+                    source, output, backend='auto', gpu=-1, batch_size=2)
+            with self.assertRaises(ValueError):
+                compiler.save_compiled_model(
                     source, output, backend='aoti', gpu=-1, batch_size=2,
                     require_full_compilation=False)
             self.assertFalse(output.exists())
 
-            # Compile with the stored batch and record the actual conditions in the package.
-            compiler.save_compiled_model(source, output, backend='auto', gpu=-1, batch_size=2)
+            # Compile with the default backend and the stored batch, and record the actual
+            # conditions in the package.
+            compiler.save_compiled_model(source, output, gpu=-1, batch_size=2)
             metadata = read_model_metadata(output)
             self.assertEqual(
                 {key: metadata[key] for key in (
