@@ -20,8 +20,10 @@ ENV DEBIAN_FRONTEND=noninteractive
 ADD https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb /tmp/cuda-keyring.deb
 
 # Install runtime dependencies and python modules in a single layer to minimize the image size
-# - g++, python3.12-dev and the CUDA runtime headers/libraries are required
+# - g++ and the CUDA headers (cuda-cudart-dev, cuda-crt) are required
 #   to compile ExportedProgram models with AOTInductor
+# - gcc (installed as a dependency of g++) and python3.12-dev are required
+#   by Triton, which builds its CUDA launcher module while compiling GPU kernels
 # - pip is used only for installation and removed afterwards
 # - torch/test contains test binaries of PyTorch, which are not needed at runtime
 RUN apt-get update \
