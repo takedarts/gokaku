@@ -25,6 +25,10 @@ Gokakuは以下のいずれかの方法で実行できます。
 バイナリファイルは提供していないため、ソースファイルからビルドして実行するか、Dockerイメージを使用して実行してください。
 ただし、TensorRTを使用してGokakuを実行する場合は、ソースファイルからビルドする必要があります。
 
+**注意** 現在、Windows（Visual Studio）環境ではモデルのコンパイルが正常に完了しない問題があるため、ソースファイルからビルドしたGokakuを実行できません。
+Windows環境では[Dockerを使用した実行](#dockerを使用した実行)を利用してください。
+そのため、Windows環境ではTensorRTを使用したGokakuの実行はできません。
+
 ## ソースファイルからの実行
 ### ビルド方法
 このプログラムの大部分はCythonとC++によって記述されています。
@@ -50,7 +54,6 @@ pip install torch-tensorrt
 
 次に、`src/build.py`を実行してCythonとC++のコードをビルドします。
 Linux環境やMacOS環境では`make`が必要となります。
-Windows環境では`MSBuild`が必要となります（MSBuildはVisual Studioに含まれています）。
 ```
 python src/build.py
 ```
@@ -161,7 +164,7 @@ docker pull takedarts/gokaku:v2.4-cuda13.2
 ```
 
 ダウンロードしたDockerイメージで以下のコマンドを実行し、DockerからGPUにアクセスできることを確認してください。
-GPUの情報が表示されれば、GPUを使用してDocker版のGokakuを実行できます。
+GPUの情報が表示されれば、GPUを使用してDocker版のGokakuを実行できます（Windows環境では、Docker DesktopをインストールしてWSL2バックエンドを有効にする必要があります）。
 ```
 docker run --rm --gpus all takedarts/gokaku:v2.4-cuda13.2 nvidia-smi
 ```

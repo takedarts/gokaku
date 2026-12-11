@@ -26,6 +26,10 @@ Gokaku can be run using one of the following methods:
 Since no binary files are provided, please either compile and run the source code yourself or run it using the Docker image.
 However, if you want to run Gokaku with TensorRT, you need to build from source files.
 
+**Note:** There is currently an issue where model compilation does not complete successfully on Windows (Visual Studio), so Gokaku built from source files cannot be run on Windows.
+On Windows, please use [Running with Docker](#running-with-docker) instead.
+As a result, Gokaku cannot be run with TensorRT on Windows.
+
 ## Running from Source Files
 ### Build Instructions
 Most of this program is written in Cython and C++.
@@ -51,7 +55,6 @@ pip install torch-tensorrt
 
 Next, run `src/build.py` to compile the Cython and C++ code.
 On Linux or macOS environments, `make` is required.
-On Windows environments, `MSBuild` is required (MSBuild is included with Visual Studio).
 ```
 python src/build.py
 ```
@@ -161,7 +164,7 @@ docker pull takedarts/gokaku:v2.4-cuda13.2
 ```
 
 Run the following command with the downloaded Docker image to check that the GPU can be accessed from Docker.
-If the GPU information is displayed, you can run Docker version of Gokaku using GPU:
+If the GPU information is displayed, you can run Docker version of Gokaku using GPU (on Windows, you need to install Docker Desktop and enable the WSL2 backend):
 ```
 docker run --rm --gpus all takedarts/gokaku:v2.4-cuda13.2 nvidia-smi
 ```
