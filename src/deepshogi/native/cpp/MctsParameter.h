@@ -1,7 +1,5 @@
 #pragma once
 
-#include <cstdint>
-
 namespace deepshogi {
 
 /**
@@ -10,20 +8,19 @@ namespace deepshogi {
 class MctsParameter {
  public:
   /**
-   * Creates a parameter object.
-   * @param nyugyokuScoreBlack Score required for black's entering-king declaration
-   * @param nyugyokuScoreWhite Score required for white's entering-king declaration
-   * @param drawTurn Number of moves until a draw
-   * @param pucbConstantInit Initial value of the constant multiplied by the PUCB confidence upper bound
-   * @param pucbConstantBase Rate-of-change value of the constant multiplied by the PUCB confidence upper bound
+   * Create the parameter object.
+   * @param sennichitePenalty Penalty assigned to repetition evaluations.
+   * @param pucbConstantInit Initial PUCB exploration coefficient.
+   * @param pucbConstantBase Base controlling the PUCB exploration coefficient.
+   * @param pucbMinVisitsRate Minimum visit ratio for prioritizing PUCB children.
    */
   MctsParameter(
-      int32_t nyugyokuScoreBlack, int32_t nyugyokuScoreWhite, int32_t drawTurn,
-      float pucbConstantInit, float pucbConstantBase);
+      float sennichitePenalty, float pucbConstantInit,
+      float pucbConstantBase, float pucbMinVisitsRate);
 
   /**
-   * Copies a parameter object.
-   * @param other The source parameter object to copy from
+   * Copy the parameter object.
+   * @param other Source parameter object.
    */
   MctsParameter(const MctsParameter& other) = default;
 
@@ -33,70 +30,57 @@ class MctsParameter {
   virtual ~MctsParameter() = default;
 
   /**
-   * Gets the score required for black's entering-king declaration.
-   * @return Score required for black's entering-king declaration
+   * Return the penalty assigned to repetition evaluations.
+   * @return Penalty assigned to repetition evaluations.
    */
-  inline int32_t getNyugyokuScoreBlack() const {
-    return _nyugyokuScoreBlack;
+  inline float getSennichitePenalty() const {
+    return _sennichitePenalty;
   }
 
   /**
-   * Gets the score required for white's entering-king declaration.
-   * @return Score required for white's entering-king declaration
-   */
-  inline int32_t getNyugyokuScoreWhite() const {
-    return _nyugyokuScoreWhite;
-  }
-
-  /**
-   * Gets the number of moves until a draw.
-   * @return Number of moves until a draw
-   */
-  inline int32_t getDrawTurn() const {
-    return _drawTurn;
-  }
-
-  /**
-   * Gets the initial value of the constant multiplied by the PUCB confidence upper bound.
-   * @return Initial value of the constant multiplied by the PUCB confidence upper bound
+   * Return the initial PUCB exploration coefficient.
+   * @return Initial PUCB exploration coefficient.
    */
   inline float getPucbConstantInit() const {
     return _pucbConstantInit;
   }
 
   /**
-   * Gets the rate-of-change value of the constant multiplied by the PUCB confidence upper bound.
-   * @return Rate-of-change value of the constant multiplied by the PUCB confidence upper bound
+   * Return the base controlling the PUCB exploration coefficient.
+   * @return Base controlling the PUCB exploration coefficient.
    */
   inline float getPucbConstantBase() const {
     return _pucbConstantBase;
   }
 
+  /**
+   * Return the minimum visit ratio for prioritizing PUCB children.
+   * @return Minimum visit ratio for prioritizing PUCB children.
+   */
+  inline float getPucbMinVisitsRate() const {
+    return _pucbMinVisitsRate;
+  }
+
  private:
   /**
-   * Score required for black's entering-king declaration.
+   * Penalty assigned to repetition evaluations.
    */
-  int32_t _nyugyokuScoreBlack;
+  float _sennichitePenalty;
 
   /**
-   * Score required for white's entering-king declaration.
-   */
-  int32_t _nyugyokuScoreWhite;
-
-  /**
-   * Number of moves until a draw.
-   */
-  int32_t _drawTurn;
-
-  /**
-   * Initial value of the constant multiplied by the PUCB confidence upper bound.
+   * Initial PUCB exploration coefficient.
    */
   float _pucbConstantInit;
 
   /**
-   * Rate-of-change value of the constant multiplied by the PUCB confidence upper bound.
+   * Base controlling the PUCB exploration coefficient.
    */
   float _pucbConstantBase;
+
+  /**
+   * Minimum visit ratio for prioritizing PUCB children.
+   */
+  float _pucbMinVisitsRate;
 };
 
 }  // namespace deepshogi

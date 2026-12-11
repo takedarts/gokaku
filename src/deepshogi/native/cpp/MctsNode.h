@@ -1,19 +1,22 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <optional>
 #include <queue>
 #include <set>
 #include <shared_mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "Board.h"
+#include "BoardHash.h"
 #include "MctsManager.h"
-#include "MctsParameter.h"
 #include "MctsPolicy.h"
 #include "MctsValue.h"
 #include "Move.h"
@@ -22,7 +25,7 @@
 namespace deepshogi {
 
 /**
- * A class for managing the state of MCTS search nodes.
+ * Manage the state of an MCTS search node.
  */
 class MctsNode {
  public:
@@ -33,22 +36,29 @@ class MctsNode {
   MctsNode(MctsManager* manager);
 
   /**
-   * Sets this node as the initial board node specified in SFEN format.
+   * Initialize this node as the root position specified by SFEN with the given nyugyoku scores.
    * @param sfen Board in SFEN format
+   * @param drawTurn Total move count at which the game is drawn.
+   * @param nyugyokuScoreBlack Points Black needs for nyugyoku (from -128 to 127).
+   * @param nyugyokuScoreWhite Points White needs for nyugyoku (from -128 to 127).
+   * @throws std::invalid_argument If a nyugyoku score is out of range.
    */
-  void initialize(const std::string sfen);
+  void initialize(const std::string& sfen, int32_t drawTurn,
+                  int32_t nyugyokuScoreBlack, int32_t nyugyokuScoreWhite);
 
   /**
-   * Applies the specified inference result to the evaluation value and predicted move probability list of this node.
-   * @param value Board evaluation value
-   * @param policies List of predicted probabilities for the next move
+   * Apply inference results to this node's evaluation and move probabilities.
+   * @param value Position evaluation.
+   * @param remainingTurns Predicted moves remaining until the game ends.
+   * @param policies Predicted probabilities of the next moves.
    */
   void applyInferenceResult(
-      float value, const std::vector<std::pair<Move, float>>& policies);
+      float value, float remainingTurns,
+      const std::vector<std::pair<Move, float>>& policies);
 
   /**
-   * Updates the MCTS evaluation value of this node.
-   * @param mctsValue MCTS evaluation value
+   * Update this node's MCTS evaluation.
+   * @param mctsValue MCTS evaluation.
    */
   void updateMctsValue(float mctsValue);
 
@@ -59,7 +69,8 @@ class MctsNode {
    * - The board has not been evaluated
    * - No legal moves exist
    * - A checkmate move sequence has been found by checkmate search
-   * - This is not the root node, and an entering-king declaration is possible or the draw move count has been reached
+   * - This is not the root node, and an entering-king declaration is possible or the draw move
+   * count has been reached
    * Returns nullptr if search is canceled.
    * @param equally true to equalize the search visit count
    * @param width Search width (0 means automatic adjustment)
@@ -74,6 +85,7 @@ class MctsNode {
 
   /**
    * Performs checkmate search.
+   * Only an aborted search is reset to unsearched so that it can be searched again on resume.
    * @param engine Checkmate search engine
    * @param depth Search depth for checkmate search
    */
@@ -90,8 +102,14 @@ class MctsNode {
   void setAsRootNode();
 
   /**
-   * Returns true if this node's board has been evaluated.
-   * @return true if the board has been evaluated
+   * Carry the move numbers of earlier positions forward when changing the root.
+   * @param oldRootNode Previous root node.
+   */
+  void takeRepetitionHistory(MctsNode* oldRootNode);
+
+  /**
+   * Return true if this node's position has been evaluated.
+   * @return True if the position has been evaluated.
    */
   bool isEvaluated();
 
@@ -108,10 +126,24 @@ class MctsNode {
   float getNodeValue();
 
   /**
-   * Returns the list of predicted probabilities for the next move of this node.
-   * @return List of predicted probabilities for the next move
+   * Return the predicted moves remaining from this node until the game ends.
+   * @return Predicted moves remaining until the game ends.
+   */
+  float getRemainingTurns();
+
+  /**
+   * Return the predicted probabilities of this node's next moves.
+   * @return Predicted next-move probabilities.
    */
   std::vector<MctsPolicy> getPolicies();
+
+  /**
+   * Return the policy and search evaluation of this position.
+   * @param value Output for this position's search evaluation from Black's perspective.
+   * @param remainingTurns Output for the predicted moves remaining from this position.
+   * @return Moves and their predicted probabilities.
+   */
+  std::vector<std::pair<Move, float>> getPolicyMoves(float& value, float& remainingTurns);
 
   /**
    * Returns the parent node.
@@ -129,14 +161,14 @@ class MctsNode {
    * Gets the node object for when the specified move is made.
    * If no node object exists, returns a newly created object.
    * The created node object is not registered as a child node of this node object.
-   * @param move Move
+   * @param move Move being examined.
    * @return Pointer to the node object
    */
   MctsNode* getChild(const Move& move);
 
   /**
    * Removes the node object for when the specified move is made from the child node list.
-   * @param move Move
+   * @param move Move being examined.
    */
   void removeChild(const Move& move);
 
@@ -147,14 +179,14 @@ class MctsNode {
   int32_t getVisits();
 
   /**
-   * Gets the playout count.
-   * @return Playout count
+   * Return the largest visit count among candidate moves.
+   * @return Largest child visit count.
    */
-  int32_t getPlayouts();
+  int32_t getPvVisits();
 
   /**
-   * Gets the MCTS evaluation value of this node.
-   * @return MCTS evaluation value
+   * Return this node's MCTS evaluation.
+   * @return MCTS evaluation.
    */
   float getMctsValue();
 
@@ -165,16 +197,17 @@ class MctsNode {
   float getMctsValueLCB();
 
   /**
-   * Gets the priority of this node based on PUCB.
-   * @param totalVisits Total visit count
-   * @return Priority
+   * Return this node's PUCB priority.
+   * @param totalVisits Total visit count.
+   * @param childrenSize Number of children of the parent node.
+   * @return Whether visits are below the minimum, paired with the PUCB priority.
    */
-  float getPriorityByPUCB(int32_t totalVisits);
+  std::pair<bool, float> getPriorityByPUCB(int32_t totalVisits, int32_t childrenSize);
 
   /**
-   * Gets the checkmate move sequence of this node.
-   * Returns an empty array if no checkmate sequence has been found.
-   * @return Checkmate move sequence
+   * Return this node's checkmating move sequence.
+   * Return an empty vector if no checkmating sequence is known.
+   * @return Checkmating move sequence.
    */
   std::vector<Move> getCheckmateMoves();
 
@@ -192,7 +225,7 @@ class MctsNode {
 
   /**
    * Returns the board object of this node.
-   * @return Board object of this node
+   * @return Position stored in this node
    */
   inline const Board& getBoard() const {
     return _board;
@@ -247,12 +280,7 @@ class MctsNode {
   float _probability;
 
   /**
-   * true if this node is the first child of its parent node.
-   */
-  bool _firstChild;
-
-  /**
-   * true if evaluation of this node is in progress.
+   * True while this node is being evaluated.
    */
   bool _evaluating;
 
@@ -267,14 +295,19 @@ class MctsNode {
   float _nodeValue;
 
   /**
-   * List of predicted probabilities for the next move of this node.
-   * This list is updated when the board evaluation value of this node is updated.
-   * However, when this node is in a terminal state, this list is empty.
-   * This node is in a terminal state under any of the following conditions:
-   * - No legal moves exist (loss)
-   * - An entering-king declaration is possible (win)
-   * - The maximum move count has been reached (draw)
-   * - A checkmate move sequence has been found (win)
+   * Predicted moves remaining from this node until the game ends.
+   */
+  float _remainingTurns;
+
+  /**
+   * Predicted probabilities of this node's next moves.
+   * Update this list when the position evaluation changes.
+   * The list is empty for terminal nodes.
+   * A node is terminal under any of the following conditions.
+   * - No legal moves exist (loss).
+   * - An entering-king victory can be declared (win).
+   * - The maximum move count is reached (draw).
+   * - A checkmating move sequence has been found (win).
    */
   std::vector<MctsPolicy> _policies;
 
@@ -294,12 +327,12 @@ class MctsNode {
   std::atomic<int32_t> _visits;
 
   /**
-   * Playout count.
+   * Largest child visit count.
    */
-  std::atomic<int32_t> _playouts;
+  std::atomic<int32_t> _pvVisits;
 
   /**
-   * MCTS evaluation value.
+   * MCTS evaluation.
    */
   MctsValue _mctsValue;
 
@@ -326,7 +359,17 @@ class MctsNode {
   bool _checkmateMoveSearched;
 
   /**
-   * List of candidate moves waiting to be registered as child nodes.
+   * Most recent move number of each position that appeared before the root position.
+   */
+  std::map<BoardHash, int32_t> _appearedTurns;
+
+  /**
+   * Move number right after each side last played a non-checking move, or -1 if none.
+   */
+  std::array<int32_t, 2> _lastNonCheckTurns;
+
+  /**
+   * Candidate moves waiting to be registered as children.
    */
   std::queue<MctsPolicy> _waitingPolicies;
 
@@ -341,15 +384,35 @@ class MctsNode {
   void _resetNode();
 
   /**
-   * Gets the next node object to evaluate.
-   * This function assumes that this node has already been evaluated.
-   * @param equally true to equalize the search visit count
-   * @param width Search width (0 means automatic adjustment)
-   * @param temperature Temperature parameter for search
-   * @param noise Strength of Gumbel noise for search
-   * @return Next node object to evaluate
+   * Update visit counts for this node and its parent.
+   */
+  void _incrementVisits();
+
+  /**
+   * Get the next node to evaluate.
+   * This method requires the current node to have been evaluated.
+   * @param equally True to distribute visits equally.
+   * @param width Search width; zero adjusts it automatically.
+   * @param temperature Search temperature.
+   * @param noise Strength of Gumbel noise during search.
+   * @return Next node to evaluate.
    */
   MctsNode* _pickupNextNode(bool equally, int32_t width, float temperature, float noise);
+
+  /**
+   * Find the most recent move number of an identical position on the path including this node
+   * and in the game history.
+   * @param hash Position to find.
+   * @return Most recent move number of the position, or empty if it has not appeared.
+   */
+  std::optional<int32_t> _findAppearedTurn(const BoardHash& hash) const;
+
+  /**
+   * Inherit the check history from the node before the move and reflect the move to this
+   * position.
+   * @param parent Node before the move.
+   */
+  void _updateCheckHistory(const MctsNode& parent);
 };
 
 }  // namespace deepshogi

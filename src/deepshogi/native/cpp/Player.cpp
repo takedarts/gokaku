@@ -1,6 +1,9 @@
 #include "Player.h"
 
+#include <algorithm>
+#include <limits>
 #include <sstream>
+#include <stdexcept>
 
 namespace deepshogi {
 
@@ -8,24 +11,25 @@ namespace deepshogi {
 constexpr char DEFAULT_SFEN[] = "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1";
 
 /**
- * Creates a player object.
- * @param processor Object that performs inference
- * @param threads Number of threads
- * @param searchMaxVisits Maximum visit count for a node
- * @param nyugyokuScoreBlack Score required for first-player nyugyoku declaration
- * @param nyugyokuScoreWhite Score required for second-player nyugyoku declaration
- * @param drawTurn Number of moves until draw
- * @param checkSearchDepth Search depth for checkmate sequences
- * @param checkSearchNode Number of search nodes for checkmate sequences
- * @param checkNodeDepth Maximum depth of nodes to perform checkmate search
- * @param pucbConstantInit Initial value of the constant multiplied by the PUCB confidence upper bound
- * @param pucbConstantBase Change value of the constant multiplied by the PUCB confidence upper bound
+ * Create the player object.
+ * @param processor Inference processor.
+ * @param threads Number of threads.
+ * @param searchMaxVisits Maximum node visit count.
+ * @param nyugyokuScoreBlack Points Black needs for nyugyoku (from -128 to 127).
+ * @param nyugyokuScoreWhite Points White needs for nyugyoku (from -128 to 127).
+ * @param sennichitePenalty Penalty assigned to repetition evaluations.
+ * @param checkSearchDepth Checkmate search depth.
+ * @param checkSearchNode Checkmate search node capacity.
+ * @param checkNodeDepth Maximum node depth at which to search for checkmate.
+ * @param pucbConstantInit Initial PUCB exploration coefficient.
+ * @param pucbConstantBase Base controlling the PUCB exploration coefficient.
+ * @param pucbMinVisitsRate Minimum visit ratio for prioritizing PUCB children.
  */
 Player::Player(
     InferenceProcessor* processor, int32_t threads, int32_t searchMaxVisits,
-    int32_t nyugyokuScoreBlack, int32_t nyugyokuScoreWhite, int32_t drawTurn,
+    int32_t nyugyokuScoreBlack, int32_t nyugyokuScoreWhite, float sennichitePenalty,
     int32_t checkSearchDepth, int32_t checkSearchNode, int32_t checkNodeDepth,
-    float pucbConstantInit, float pucbConstantBase)
+    float pucbConstantInit, float pucbConstantBase, float pucbMinVisitsRate)
     : _mutex(),
       _searchCondition(),
       _updateCondition(),
@@ -36,25 +40,49 @@ Player::Player(
       _threadPool(threads),
       _searchThread(),
       _updateThread(),
+      _defaultNyugyokuScoreBlack(nyugyokuScoreBlack),
+      _defaultNyugyokuScoreWhite(nyugyokuScoreWhite),
       _manager(MctsParameter(
-          nyugyokuScoreBlack, nyugyokuScoreWhite, drawTurn,
-          pucbConstantInit, pucbConstantBase)),
-      _root(_manager.createNode()),
-      _searchMaxVisits(searchMaxVisits),
+          sennichitePenalty, pucbConstantInit, pucbConstantBase, pucbMinVisitsRate)),
+      _root(nullptr),
+      _searchMaxVisits(std::max(searchMaxVisits, 1)),
+      _maxEvaluatingSize(0),
       _checkSearchDepth(checkSearchDepth),
       _checkNodeDepth(checkNodeDepth),
       _searchEqually(false),
       _searchCandidateWidth(0),
-      _searchTemperature(0.0f),
+      _searchTemperature(1.0f),
       _searchNoise(0.0f),
       _runnings(0),
+      _updatingNodes(0),
+      _pendingInferences(0),
       _paused(false),
       _stopped(true),
+      _stopRequested(false),
+      _stopSequence(0),
       _terminated(false),
       _canceled(false),
+      _checkmateRescan(true),
       _evaluatingNodes(),
       _checkingNodes() {
-  _root->initialize(DEFAULT_SFEN);
+  // Reject a missing processor before creating the root or starting search threads.
+  if (processor == nullptr) {
+    throw std::invalid_argument("processor must not be null.");
+  }
+
+  // Validate the evaluation queue limit in a wider type and reuse it during search.
+  const int64_t evaluating_size =
+      static_cast<int64_t>(processor->getBatchSize()) * processor->getThreadSize();
+
+  if (evaluating_size > std::numeric_limits<int32_t>::max() / 10) {
+    throw std::invalid_argument("Evaluation queue size exceeds int32 range.");
+  }
+
+  _maxEvaluatingSize = static_cast<int32_t>(evaluating_size * 10);
+
+  // Create the board and start search and update threads after validating settings.
+  _root = _manager.createNode();
+  _root->initialize(DEFAULT_SFEN, 0x7fff, _defaultNyugyokuScoreBlack, _defaultNyugyokuScoreWhite);
   _searchThread = std::thread(&Player::_runSearch, this);
   _updateThread = std::thread(&Player::_runUpdate, this);
 }
@@ -65,7 +93,9 @@ Player::Player(
 Player::~Player() {
   {
     std::lock_guard<std::mutex> lock(_mutex);
-    _canceled.store(true, std::memory_order_release);
+    // Abort PN searches and wait for running tasks and inferences to be collected.
+    _stopRequested = true;
+    _cancelSearch();
     _terminated = true;
   }
 
@@ -76,25 +106,48 @@ Player::~Player() {
 }
 
 /**
- * Initializes the state of the player object.
+ * Initializes the state of the player object with the nyugyoku scores given at construction.
  * @param sfen SFEN of the initial position
+ * @param drawTurn Total move count at which the game is drawn.
  */
-void Player::initialize(const std::string& sfen) {
+void Player::initialize(const std::string& sfen, int32_t drawTurn) {
+  initialize(sfen, drawTurn, _defaultNyugyokuScoreBlack, _defaultNyugyokuScoreWhite);
+}
+
+/**
+ * Initializes the state of the player object with the specified nyugyoku scores.
+ * @param sfen SFEN of the initial position
+ * @param drawTurn Total move count at which the game is drawn.
+ * @param nyugyokuScoreBlack Points Black needs for nyugyoku (from -128 to 127).
+ * @param nyugyokuScoreWhite Points White needs for nyugyoku (from -128 to 127).
+ */
+void Player::initialize(const std::string& sfen, int32_t drawTurn,
+                        int32_t nyugyokuScoreBlack, int32_t nyugyokuScoreWhite) {
   std::unique_lock<std::mutex> lock(_mutex);
 
-  // Pause the threads
+  // Initialize the new position before changing the original board or execution state.
+  MctsNode* new_root = _manager.createNode();
+
+  try {
+    new_root->initialize(sfen, drawTurn, nyugyokuScoreBlack, nyugyokuScoreWhite);
+  } catch (...) {
+    // Return only the failed temporary node and preserve the original search tree.
+    _manager.releaseNode(new_root);
+    throw;
+  }
+
+  // Pause the threads.
   _paused = true;
-  _canceled.store(true, std::memory_order_release);
+  _cancelSearch();
   _stopCondition.wait(lock, [this]() {
-    return _runnings == 0 && _evaluatingNodes.empty() && _checkingNodes.empty();
+    return _isSearchIdle();
   });
 
-  // Save the current root node
+  // Save the current root node.
   MctsNode* old_root = _root;
 
-  // Set the initial node as the root node
-  _root = _manager.createNode();
-  _root->initialize(sfen);
+  // Set the initial node as the root.
+  _root = new_root;
 
   // Release the search tree including the old root node
   _manager.releaseTree(old_root);
@@ -121,25 +174,56 @@ int32_t Player::getColor() {
 void Player::play(const Move& move) {
   std::unique_lock<std::mutex> lock(_mutex);
 
-  // Pause the threads
-  _paused = true;
-  _canceled.store(true, std::memory_order_release);
-  _stopCondition.wait(lock, [this]() {
-    return _runnings == 0 && _evaluatingNodes.empty() && _checkingNodes.empty();
-  });
+  // Save paused and canceled states for restoration if the move fails.
+  const bool paused = _paused;
+  const bool canceled = _canceled.load(std::memory_order_acquire);
 
-  // Save the current root node
+  // Pause the threads.
+  _paused = true;
+  _cancelSearch();
+
+  // Keep the original root until the move succeeds.
+  MctsNode* new_root = nullptr;
+
+  try {
+    _stopCondition.wait(lock, [this]() {
+      return _isSearchIdle();
+    });
+
+    new_root = _root->getChild(move);
+    new_root->takeRepetitionHistory(_root);
+  } catch (...) {
+    // Return a temporary node that could not become the root; keep expanded children in the tree.
+    if (new_root != nullptr && new_root->getParent() == nullptr) {
+      _manager.releaseNode(new_root);
+    }
+
+    // Preserve stops received while waiting and resume if the search was runnable.
+    _paused = paused;
+    _canceled.store(canceled || _stopRequested, std::memory_order_release);
+    _searchCondition.notify_one();
+
+    throw;
+  }
+
+  // Save the current root node.
   MctsNode* old_root = _root;
 
-  // Set the new root node
-  _root = old_root->getChild(move);
+  // Set the new root node.
+  _root = new_root;
   _root->setAsRootNode();
 
-  // Detach the new root node from the old root node
+  // Detach the new root from the old root.
   old_root->removeChild(move);
 
   // Release nodes other than the root node
   _manager.releaseTree(old_root);
+
+  // Reset the search settings.
+  _searchEqually = false;
+  _searchCandidateWidth = 0;
+  _searchTemperature = 1.0f;
+  _searchNoise = 0.0f;
 
   // Resume the threads
   _paused = false;
@@ -159,14 +243,14 @@ void Player::startEvaluation(
     bool equally, int32_t candidateWidth, float temperature, float noise) {
   std::unique_lock<std::mutex> lock(_mutex);
 
-  // Pause the threads
+  // Pause the threads.
   _paused = true;
-  _canceled.store(true, std::memory_order_release);
+  _cancelSearch();
   _stopCondition.wait(lock, [this]() {
-    return _runnings == 0 && _evaluatingNodes.empty() && _checkingNodes.empty();
+    return _isSearchIdle();
   });
 
-  // Update the search settings
+  // Update the search settings.
   _searchEqually = equally;
   _searchCandidateWidth = candidateWidth;
   _searchTemperature = temperature;
@@ -174,6 +258,7 @@ void Player::startEvaluation(
 
   // Set to running state
   _stopped = false;
+  _stopRequested = false;
 
   // Resume the threads
   _paused = false;
@@ -182,41 +267,75 @@ void Player::startEvaluation(
 }
 
 /**
- * Waits until the search completes.
- * @param visits Search visit count
- * @param playouts Search playout count
- * @param timelimit Time to wait (seconds)
- * @param stop true to stop the search
+ * Wait for the search to finish.
+ * @param visits Target search visit count.
+ * @param timelimit Maximum wait time in seconds.
+ * @param stop True to stop the search.
  */
-void Player::waitEvaluation(int32_t visits, int32_t playouts, float timelimit, bool stop) {
+void Player::waitEvaluation(int32_t visits, float timelimit, bool stop) {
   std::unique_lock<std::mutex> lock(_mutex);
 
-  // If 0 or more is specified for visit count or playout count,
-  // wait until the root node's visit count reaches 1 or more
-  if (visits > 0 || playouts > 0) {
-    _waitCondition.wait(lock, [this]() {
-      return _root->getVisits() > 0;
+  // Distinguish a search that has not started from one stopped after waiting began.
+  const uint64_t stop_sequence = _stopSequence;
+
+  // Wait for a first visit or checkmate, also waking when stopped during the wait.
+  if (visits > 0) {
+    _waitCondition.wait(lock, [this, stop_sequence]() {
+      return _stopRequested || _stopSequence != stop_sequence || _root->getVisits() > 0 ||
+             !_root->getCheckmateMoves().empty();
     });
   }
 
-  // Wait until one of the following conditions is met
-  // [Condition 1] Both the visit count and playout count of the root node reach the specified values
-  // [Condition 2] The root node discovers a checkmate sequence
-  // [Condition 3] The specified time has elapsed
+  // Wait until any of the following conditions is met.
+  // [Condition 0] Visits reach the maximum visit count.
+  // [Condition 1] A root or candidate visit target is met.
+  // [Condition 2] The root discovers a checkmating sequence.
+  // [Condition 3] The specified time elapses.
   std::chrono::milliseconds timeout(static_cast<int32_t>(timelimit * 1000.0f));
 
-  _waitCondition.wait_for(lock, timeout, [this, visits, playouts]() {
-    if (_root->getVisits() >= visits && _root->getPlayouts() >= playouts) {
-      return true;
-    } else if (!_root->getCheckmateMoves().empty()) {
-      return true;
-    } else {
-      return false;
-    }
-  });
+  _waitCondition.wait_for(
+      lock, timeout, [this, visits, stop_sequence]() {
+        if (_stopped || _stopRequested || _stopSequence != stop_sequence) {
+          return true;
+        } else if (_root->getVisits() >= _searchMaxVisits) {
+          return true;
+        } else if (_root->getVisits() >= visits) {
+          return true;
+        } else if (_root->getPvVisits() > static_cast<float>(visits) * 0.6f) {
+          return true;
+        } else if (!_root->getCheckmateMoves().empty()) {
+          return true;
+        } else {
+          return false;
+        }
+      });
 
-  // Stop the search
-  _stopped = _stopped || stop;
+  // Do not let an older wait stop a search restarted after a stop.
+  if (stop && _stopSequence == stop_sequence) {
+    _stopped = true;
+    _stopSequence += 1;
+    _cancelSearch();
+    lock.unlock();
+    _waitCondition.notify_all();
+  }
+}
+
+/**
+ * Request stopping and wake threads waiting for search results.
+ */
+void Player::stopEvaluation() {
+  {
+    // Stop new searches and cancel active tree traversal.
+    std::lock_guard<std::mutex> lock(_mutex);
+    _stopRequested = true;
+    _stopped = true;
+    _stopSequence += 1;
+    _cancelSearch();
+  }
+
+  // Wake both first-visit and timed result waits.
+  _waitCondition.notify_all();
+  _searchCondition.notify_all();
 }
 
 /**
@@ -226,54 +345,59 @@ void Player::waitEvaluation(int32_t visits, int32_t playouts, float timelimit, b
 std::vector<Candidate> Player::getCandidates() {
   std::unique_lock<std::mutex> lock(_mutex);
 
-  // Pause the threads
+  // Pause the threads.
   _paused = true;
-  _canceled.store(true, std::memory_order_release);
+  _cancelSearch();
+
   _stopCondition.wait(lock, [this]() {
-    return _runnings == 0 && _evaluatingNodes.empty() && _checkingNodes.empty();
+    return _isSearchIdle();
   });
 
-  // Build the list of candidate moves
+  // Build the candidate list.
   std::vector<Candidate> candidates;
 
-  // If a checkmate move exists, use only the checkmate move as the candidate
+  // If a checkmate is known, use only its first move as a candidate.
   std::vector<Move> checkmate_moves = _root->getCheckmateMoves();
 
   if (!checkmate_moves.empty()) {
     candidates.emplace_back(
         checkmate_moves[0], _root->getBoard().getColor(),
-        _root->getVisits() - 1, _root->getPlayouts(),
+        std::max(_root->getVisits() - 1, 0),
         1.0f, _root->getBoard().getColor(),
-        checkmate_moves);
+        static_cast<float>(checkmate_moves.size()), checkmate_moves);
   }
-  // If no checkmate sequence exists, use the child node list as candidates
-  // If a child node has a checkmate sequence, set the evaluation value to opponent win
+  // Otherwise, build candidates from the child nodes.
+  // If a child has a checkmate, evaluate it as a win for the opponent.
   else {
     for (MctsNode* node : _root->getChildren()) {
-      if (!node->getCheckmateMoves().empty()) {
+      std::vector<Move> node_checkmate_moves = node->getCheckmateMoves();
+
+      if (!node_checkmate_moves.empty()) {
         candidates.emplace_back(
             node->getMove(), _root->getBoard().getColor(),
-            node->getVisits(), node->getPlayouts(),
+            node->getVisits(),
             node->getProbability(), node->getBoard().getColor(),
+            static_cast<float>(node_checkmate_moves.size()),
             node->getVariations());
       } else {
         candidates.emplace_back(
             node->getMove(), _root->getBoard().getColor(),
-            node->getVisits(), node->getPlayouts(),
+            node->getVisits(),
             node->getProbability(), node->getMctsValue(),
-            node->getVariations());
+            node->getRemainingTurns(), node->getVariations());
       }
     }
   }
 
-  // If no candidates exist, add a move based on PolicyNetwork
+  // If no candidates exist, add the policy's selected move.
   if (candidates.empty()) {
-    Move policy_move = _root->getPolicyMove();
+    Move fallback = _root->getPolicyMove();
 
-    if (policy_move != MOVE_INVALID) {
+    if (fallback != MOVE_INVALID) {
       candidates.emplace_back(
-          _root->getPolicyMove(), _root->getBoard().getColor(),
-          0, 0, 1.0f, _root->getMctsValue());
+          fallback, _root->getBoard().getColor(),
+          0, 1.0f, _root->getMctsValue(),
+          std::max(_root->getRemainingTurns() - 1.0f, 0.0f));
     }
   }
 
@@ -283,6 +407,18 @@ std::vector<Candidate> Player::getCandidates() {
   _searchCondition.notify_one();
 
   return candidates;
+}
+
+/**
+ * Return the policy and search evaluation of the current position.
+ * @param value Output for the current position's search evaluation from Black's perspective.
+ * @param remainingTurns Output for the predicted moves remaining from the current position.
+ * @return Moves and their predicted probabilities.
+ */
+std::vector<std::pair<Move, float>> Player::getPolicyMoves(float& value, float& remainingTurns) {
+  // Prevent the root from changing and read the evaluation of the current position
+  std::lock_guard<std::mutex> lock(_mutex);
+  return _root->getPolicyMoves(value, remainingTurns);
 }
 
 /**
@@ -296,7 +432,7 @@ int32_t Player::getVisits() {
 
 /**
  * Copies the board state to the specified board object.
- * @param board Board object
+ * @param board Destination for the current position
  */
 void Player::copyBoardTo(Board* board) {
   std::unique_lock<std::mutex> lock(_mutex);
@@ -311,14 +447,14 @@ std::string Player::toString() {
   std::unique_lock<std::mutex> lock(_mutex);
   std::stringstream ss;
 
-  // Pause the threads
+  // Pause the threads.
   _paused = true;
-  _canceled.store(true, std::memory_order_release);
+  _cancelSearch();
   _stopCondition.wait(lock, [this]() {
-    return _runnings == 0 && _evaluatingNodes.empty() && _checkingNodes.empty();
+    return _isSearchIdle();
   });
 
-  // Convert the board state to a string
+  // Convert the board state to a string.
   ss << "--- Board ---" << std::endl
      << _root->getBoard() << std::endl;
 
@@ -339,13 +475,12 @@ std::string Player::toString() {
        << "Prob=" << std::fixed << std::setprecision(2) << current->getProbability() << ", "
        << "Value=" << std::fixed << std::setprecision(2) << current->getNodeValue() << ", "
        << "Visits=" << current->getVisits() << ", "
-       << "Playouts=" << current->getPlayouts() << ", "
        << "MctsValue=" << std::fixed << std::setprecision(2) << current->getMctsValue() << ", "
        << "Checkmate=" << (!current->getCheckmateMoves().empty() ? "Yes" : "No")
        << std::endl;
 
     std::vector<MctsNode*> children = current->getChildren();
-    for (auto it = children.rbegin(); it != children.rend(); ++it) {
+    for (auto it = children.rbegin(); it != children.rend(); it++) {
       stack.emplace_back(*it, prefix + "  ");
     }
   }
@@ -359,17 +494,9 @@ std::string Player::toString() {
 }
 
 /**
- * Executes search.
+ * Run the search.
  */
 void Player::_runSearch() {
-  // Calculate the maximum number of evaluating nodes
-  const int32_t max_evaluating_size =
-      _processor->getBatchSize() * _processor->getThreadSize() * 10;
-
-  // Create a variable to save the root node pointer
-  // Used to detect changes in the root node
-  MctsNode* last_root_node = nullptr;
-
   while (true) {
     // Node for which to execute checkmate search
     MctsNode* checkmate_search_node = nullptr;
@@ -377,42 +504,38 @@ void Player::_runSearch() {
     {
       std::unique_lock<std::mutex> lock(_mutex);
 
-      // Wait until search processing becomes executable
-      // Conditions for search processing to become executable (any of the following):
-      // - [Stop] Termination is requested, no running threads,
-      //   no evaluating nodes, no checkmate-search-waiting nodes
-      // - [Checkmate search] There are checkmate-search-waiting nodes
-      // - [Move search] No termination, stop, or pause request,
-      //   running thread count < thread pool size,
-      //   evaluating node count < max evaluating node count, search count < max visit count
-      _searchCondition.wait(lock, [this, max_evaluating_size]() {
-        if (_terminated && _runnings == 0 &&
-            _evaluatingNodes.empty() && _checkingNodes.empty()) {
+      // While stopped, only clean up the queue and exit; register tasks only while runnable
+      _searchCondition.wait(lock, [this]() {
+        if (_terminated && _isSearchIdle()) {
           return true;
-        } else if (!_checkingNodes.empty()) {
-          return true;
-        } else if (
-            !_terminated && !_stopped && !_paused &&
-            _runnings < _threadPool.getSize() &&
-            _evaluatingNodes.size() < max_evaluating_size &&
-            _root->getVisits() < _searchMaxVisits) {
-          return true;
-        } else {
-          return false;
         }
+
+        if (_terminated || _stopRequested || _stopped || _paused) {
+          return !_checkingNodes.empty();
+        }
+
+        return _runnings < _threadPool.getSize() &&
+               (_checkmateRescan || !_checkingNodes.empty() ||
+                (_evaluatingNodes.size() < _maxEvaluatingSize &&
+                 _root->getVisits() < _searchMaxVisits));
       });
 
-      // If the stop condition is met, exit the loop
-      if (_terminated && _runnings == 0 &&
-          _evaluatingNodes.empty() && _checkingNodes.empty()) {
-        break;
+      // Also collect queue entries added concurrently with a stop and notify the update thread
+      if (_terminated || _stopRequested || _stopped || _paused) {
+        _cancelSearch();
+
+        if (_terminated && _isSearchIdle()) {
+          break;
+        }
+
+        continue;
       }
 
-      // If the root node has changed,
-      // add nodes up to the specified depth that have not yet had checkmate search performed
+      // After resuming, re-register aborted or unstarted checkmate searches even for the same root
+      // Add nodes within the specified depth whose checkmate search has not run
       // to the checkmate search waiting queue
-      if (last_root_node != _root) {
-        last_root_node = _root;
+      if (_checkmateRescan) {
+        _checkmateRescan = false;
 
         // Check all nodes up to the specified depth using depth-first search
         std::vector<std::pair<MctsNode*, int32_t>> stack = {{_root, 0}};
@@ -440,11 +563,17 @@ void Player::_runSearch() {
         _checkingNodes.pop();
       }
 
-      // Otherwise, execute search processing
+      // Wait for the next notification when nothing was re-registered and MCTS cannot run
+      if (checkmate_search_node == nullptr &&
+          (_evaluatingNodes.size() >= _maxEvaluatingSize ||
+           _root->getVisits() >= _searchMaxVisits)) {
+        continue;
+      }
+
       _runnings += 1;
     }
 
-    // If there is a checkmate search node, register the checkmate search processing in the thread pool
+    // Submit queued checkmate searches to the thread pool.
     if (checkmate_search_node != nullptr) {
       _threadPool.submit([this, checkmate_search_node]() {
         _runCheckmateSearch(checkmate_search_node);
@@ -478,7 +607,37 @@ void Player::_runSearch() {
 }
 
 /**
- * Expands the search tree.
+ * Abort running searches and defer unstarted PN searches to re-registration on the next resume.
+ * Call this function while holding _mutex.
+ */
+void Player::_cancelSearch() {
+  // Keep the abort request until running tasks are collected to guarantee node lifetimes
+  _canceled.store(true, std::memory_order_release);
+  _pnsearch.abortSearch();
+  _checkmateRescan = true;
+
+  while (!_checkingNodes.empty()) {
+    _checkingNodes.pop();
+  }
+
+  // Also wake search, update, and collection waiters that can finish only by clearing the queue
+  _searchCondition.notify_one();
+  _updateCondition.notify_one();
+  _stopCondition.notify_all();
+}
+
+/**
+ * Return true when the search is idle.
+ * Call this function while holding the synchronization lock.
+ * @return True when the search is idle.
+ */
+bool Player::_isSearchIdle() const {
+  return _runnings == 0 && _updatingNodes == 0 && _pendingInferences == 0 &&
+         _evaluatingNodes.empty() && _checkingNodes.empty();
+}
+
+/**
+ * Expand the search tree.
  */
 void Player::_runExpand() {
   // Copy the search settings to local variables
@@ -518,24 +677,19 @@ void Player::_runExpand() {
     depth += 1;
   }
 
-  // The visit and playout count have been updated by the last executed `node->pickupNextNode()`
-  // Notify the waiting thread that the visit and playout count have been updated
-  _waitCondition.notify_all();
-
-  // If not yet evaluated
+  // If the node has not been evaluated,
   if (!node->isEvaluated()) {
-    // Register the node as a target in the board evaluation inference model
-    _processor->submit(node, [this](MctsNode* node) {
-      std::unique_lock<std::mutex> lock(_mutex);
-      _updateCondition.notify_one();
-    });
+    // submit it to the inference processor.
+    _submitInference(node);
 
-    // If the node is shallower than the specified depth and checkmate search has not been performed,
-    // add the node to the checkmate search waiting queue
+    // If the node is below the specified depth and checkmate search has not run,
+    // add it to the checkmate search queue.
     if (depth < _checkNodeDepth && !node->isCheckmateSearched()) {
       std::unique_lock<std::mutex> lock(_mutex);
-      _checkingNodes.push(node);
-      _searchCondition.notify_one();
+      if (!_stopped && !_stopRequested && !_paused && !_terminated) {
+        _checkingNodes.push(node);
+        _searchCondition.notify_one();
+      }
     }
   }
 
@@ -545,22 +699,92 @@ void Player::_runExpand() {
     _evaluatingNodes.push(node);
     _updateCondition.notify_one();
   }
+
+  // Notify after passing through the waiters' mutex to prevent missed wakeups.
+  _waitCondition.notify_all();
+}
+
+/**
+ * Submit an inference request while tracking callback completion.
+ * @param node Node to evaluate.
+ */
+void Player::_submitInference(MctsNode* node) {
+  {
+    // Count the request before submission so the evaluated flag alone cannot imply idleness.
+    std::lock_guard<std::mutex> lock(_mutex);
+    _pendingInferences += 1;
+  }
+
+  // Submit outside the lock so a synchronous cache-hit callback can acquire the same mutex.
+  try {
+    _processor->submit(node, [this](MctsNode*) { _finishInference(); });
+  } catch (...) {
+    // Restore the pending count if submission fails before the request is accepted.
+    _finishInference();
+    throw;
+  }
+}
+
+/**
+ * Record inference completion or submission failure and notify waiting threads.
+ */
+void Player::_finishInference() {
+  // Hold the mutex through the last access because the player may be destroyed at zero.
+  std::lock_guard<std::mutex> lock(_mutex);
+  --_pendingInferences;
+  _updateCondition.notify_one();
+  _searchCondition.notify_one();
+  _stopCondition.notify_all();
 }
 
 /**
  * Executes checkmate search.
+ * @param node Node whose position is searched for checkmate.
  */
 void Player::_runCheckmateSearch(MctsNode* node) {
+  {
+    // Skip tasks stopped while waiting in the thread pool.
+    std::lock_guard<std::mutex> lock(_mutex);
+    if (_stopped || _stopRequested || _paused || _terminated) {
+      return;
+    }
+  }
+
   // Use the PN search engine to search for long-sequence checkmate moves
   PnSearchEngine* engine = _pnsearch.acquire();
+  {
+    // Do not start a new search even if a stop notification completed before the engine was lent
+    std::lock_guard<std::mutex> lock(_mutex);
+    if (_stopped || _stopRequested || _paused || _terminated) {
+      _pnsearch.release(engine);
+      return;
+    }
+  }
+
+  // Determine the initial PN search depth from the setting and the moves left before the limit
   int32_t remain_turn = node->getBoard().getDrawTurn() - node->getBoard().getTurn() + 1;
   int32_t search_depth = std::min(_checkSearchDepth, remain_turn);
 
-  node->searchCheckmateMoves(engine, search_depth);
+  // Search for the checkmate sequence synchronously with the lent engine
+  try {
+    node->searchCheckmateMoves(engine, search_depth);
+  } catch (...) {
+    // Do not leave the engine lent even if the node throws an exception
+    _pnsearch.release(engine);
+    throw;
+  }
+
+  // Return the engine to the pool after the search completes or is aborted
   _pnsearch.release(engine);
 
-  // If a checkmate sequence is found in the root node, notify the waiting thread
-  if (node == _root && !node->getCheckmateMoves().empty()) {
+  // After releasing the node lock, synchronize mate notification with the waiters' mutex.
+  bool notify_waiters;
+  {
+    std::lock_guard<std::mutex> lock(_mutex);
+    notify_waiters = node == _root && !node->getCheckmateMoves().empty();
+  }
+
+  if (notify_waiters) {
     _waitCondition.notify_all();
   }
 }
@@ -576,13 +800,12 @@ void Player::_runUpdate() {
       std::unique_lock<std::mutex> lock(_mutex);
 
       // Wait until update processing becomes executable
-      // Conditions for update processing to become executable (any of the following):
-      // - [Stop] Termination is requested, no running threads,
-      //   no evaluating nodes, no checkmate-search-waiting nodes
-      // - [Evaluation] There are evaluating nodes and their evaluation is complete
+      // Updates can proceed under any of the following conditions.
+      // - [Stop] Termination is requested and no threads are running,
+      //   with no nodes being evaluated or awaiting checkmate search.
+      // - [Evaluation] A pending node has finished evaluation.
       _updateCondition.wait(lock, [this]() {
-        if (_terminated && _runnings == 0 &&
-            _evaluatingNodes.empty() && _checkingNodes.empty()) {
+        if (_terminated && _isSearchIdle()) {
           return true;
         } else if (
             !_evaluatingNodes.empty() && _evaluatingNodes.front()->isEvaluated()) {
@@ -592,20 +815,22 @@ void Player::_runUpdate() {
         }
       });
 
-      // If the stop condition is met, exit the loop
-      if (_terminated && _runnings == 0 &&
-          _evaluatingNodes.empty() && _checkingNodes.empty()) {
+      // Exit the loop when the stopping conditions are met.
+      if (_terminated && _isSearchIdle()) {
         break;
       }
 
-      // Extract evaluated nodes
+      // Collect evaluated nodes.
       while (!_evaluatingNodes.empty() && _evaluatingNodes.front()->isEvaluated()) {
         finished_nodes.push_back(_evaluatingNodes.front());
         _evaluatingNodes.pop();
       }
+
+      // Increase the number of nodes being updated.
+      _updatingNodes += static_cast<int32_t>(finished_nodes.size());
     }
 
-    // Update statistics of evaluated nodes
+    // Update statistics for evaluated nodes.
     // For nodes where a checkmate sequence has been found, set the evaluation value to NodeValue
     for (MctsNode* node : finished_nodes) {
       float mcts_value = node->getNodeValue();
@@ -621,7 +846,13 @@ void Player::_runUpdate() {
       }
     }
 
-    // Notify the search processing
+    // Decrease the number of nodes being updated.
+    {
+      std::unique_lock<std::mutex> lock(_mutex);
+      _updatingNodes -= static_cast<int32_t>(finished_nodes.size());
+    }
+
+    // Notify the search worker.
     _searchCondition.notify_one();
     _stopCondition.notify_all();
   }

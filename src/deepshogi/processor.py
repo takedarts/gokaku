@@ -3,11 +3,15 @@ from typing import List
 
 import numpy as np
 
-from .config import DEFAULT_BATCH_SIZE, DEFAULT_THREADS_PER_GPU
-from .native import NativeInferenceProcessor
+from .board import Board
+from .config import (DEFAULT_BATCH_SIZE, DEFAULT_THREADS_PER_GPU,
+                     MODEL_VALUE_OFFSET)
+from .native import NativeInferenceModel, NativeInferenceProcessor
+from .validation import validate_device_ids, validate_inference_sizes
 
 
 class Processor(object):
+    '''Manage model inference and batched board evaluation.'''
     def __init__(
         self,
         model: str | Path,
@@ -18,26 +22,75 @@ class Processor(object):
         threads_per_gpu: int = DEFAULT_THREADS_PER_GPU,
         cache_size: int = 0,
     ) -> None:
-        '''Initialize processor management object.
+        '''Initialize the inference processor.
         Args:
-            model (str | Path): Path to model file
-            gpus (List[int]): List of GPU numbers to use
-            batch_size (int): Maximum batch size
-            fp16 (bool): Whether to use FP16
-            deterministic (bool): True to make results reproducible
-            threads_per_gpu (int): Number of threads per GPU
-            cache_size (int): Cache size for evaluation results
+            model (str | Path): Model file path.
+            gpus (List[int]): Device IDs to use (CPU: -1).
+            fp16 (bool): True to use half precision.
+            deterministic (bool): True for reproducible results.
+            batch_size (int): Inference batch size.
+            threads_per_gpu (int): Inference threads per device.
+            cache_size (int): Inference cache capacity.
         '''
+        # Validate devices and size calculations before starting inference threads.
+        validate_inference_sizes(len(gpus), batch_size, threads_per_gpu)
+        validate_device_ids(gpus, NativeInferenceModel.get_available_gpus())
+
         if not Path(model).exists():
             raise FileNotFoundError(f'File not found: {model}')
 
         self.native = NativeInferenceProcessor(
             str(model), gpus, fp16, deterministic, batch_size, threads_per_gpu, cache_size)
 
-    def execute(self, inputs: np.ndarray) -> np.ndarray:
-        '''Execute inference.
+        # Keep the settings applied to the running processor so that they can be referenced.
+        self._gpus = tuple(gpus)
+        self._fp16 = fp16
+        self._batch_size = batch_size
+
+    @property
+    def gpus(self) -> tuple[int, ...]:
+        '''Return the device IDs in the specified order.
+        Returns:
+            tuple[int, ...]: GPU IDs in use. -1 means the CPU.
+        '''
+        return self._gpus
+
+    @property
+    def fp16(self) -> bool:
+        '''Return the precision setting of the processor.
+        Returns:
+            bool: True if FP16 is used.
+        '''
+        return self._fp16
+
+    @property
+    def batch_size(self) -> int:
+        '''Return the fixed batch size of the processor.
+        Returns:
+            int: Number of positions in one model batch.
+        '''
+        return self._batch_size
+
+    def evaluate(self, boards: List[Board]) -> np.ndarray:
+        '''Evaluate multiple positions in one batch.
         Args:
-            inputs (np.ndarray): Input data
+            boards (List[Board]): Positions to evaluate.
+        Returns:
+            np.ndarray: Evaluation values from each position's side-to-move perspective.
+        '''
+        # Convert each position into the model input format.
+        inputs = np.stack([board.get_inputs() for board in boards])
+
+        # Run batch inference and convert win probabilities to values from -1 to 1.
+        outputs = self.execute(inputs)
+        return outputs[:, MODEL_VALUE_OFFSET] * 2.0 - 1.0
+
+    def execute(self, inputs: np.ndarray) -> np.ndarray:
+        '''Run inference.
+        Args:
+            inputs (np.ndarray): Input data.
+        Returns:
+            np.ndarray: Model outputs.
         '''
         return self.native.execute(inputs)
 

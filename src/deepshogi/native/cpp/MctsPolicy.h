@@ -8,7 +8,8 @@ namespace deepshogi {
 
 /**
  * A class for managing the predicted move probabilities of MCTS search nodes.
- * Manages the move information, its predicted probability, and the number of times it has been searched.
+ * Manages the move information, its predicted probability, and the number of times it has been
+ * searched.
  */
 class MctsPolicy {
  public:
@@ -58,7 +59,7 @@ class MctsPolicy {
    * Increments the number of times this move has been searched by 1.
    */
   inline void incrementVisits() {
-    _visits++;
+    _visits += 1;
   }
 
  private:

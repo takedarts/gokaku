@@ -2,10 +2,12 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <queue>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "Board.h"
@@ -24,35 +26,47 @@ namespace deepshogi {
 class Player {
  public:
   /**
-   * Creates a player object.
-   * @param processor Object that performs inference
-   * @param threads Number of threads
-   * @param searchMaxVisits Maximum visit count for a node
-   * @param nyugyokuScoreBlack Score required for first-player nyugyoku declaration
-   * @param nyugyokuScoreWhite Score required for second-player nyugyoku declaration
-   * @param drawTurn Number of moves until draw
-   * @param checkSearchDepth Search depth for checkmate sequences
-   * @param checkSearchNode Number of search nodes for checkmate sequences
-   * @param checkNodeDepth Maximum depth of nodes to perform checkmate search
-   * @param pucbConstantInit Initial value of the constant multiplied by the PUCB confidence upper bound
-   * @param pucbConstantBase Change value of the constant multiplied by the PUCB confidence upper bound
+   * Create the player object.
+   * @param processor Inference processor.
+   * @param threads Number of threads.
+   * @param searchMaxVisits Maximum node visit count.
+   * @param nyugyokuScoreBlack Points Black needs for nyugyoku (from -128 to 127).
+   * @param nyugyokuScoreWhite Points White needs for nyugyoku (from -128 to 127).
+   * @param sennichitePenalty Penalty assigned to repetition evaluations.
+   * @param checkSearchDepth Checkmate search depth.
+   * @param checkSearchNode Checkmate search node capacity.
+   * @param checkNodeDepth Maximum node depth at which to search for checkmate.
+   * @param pucbConstantInit Initial PUCB exploration coefficient.
+   * @param pucbConstantBase Base controlling the PUCB exploration coefficient.
+   * @param pucbMinVisitsRate Minimum visit ratio for prioritizing PUCB children.
    */
   Player(
       InferenceProcessor* processor, int32_t threads, int32_t searchMaxVisits,
-      int32_t nyugyokuScoreBlack, int32_t nyugyokuScoreWhite, int32_t drawTurn,
+      int32_t nyugyokuScoreBlack, int32_t nyugyokuScoreWhite, float sennichitePenalty,
       int32_t checkSearchDepth, int32_t checkSearchNode, int32_t checkNodeDepth,
-      float pucbConstantInit, float pucbConstantBase);
+      float pucbConstantInit, float pucbConstantBase, float pucbMinVisitsRate);
 
   /**
-   * Destroys the player object.
+   * Destroy the player object.
    */
   virtual ~Player();
 
   /**
-   * Initializes the state of the player object.
+   * Initializes the state of the player object with the nyugyoku scores given at construction.
    * @param sfen SFEN of the initial position
+   * @param drawTurn Total move count at which the game is drawn.
    */
-  void initialize(const std::string& sfen);
+  void initialize(const std::string& sfen, int32_t drawTurn);
+
+  /**
+   * Initializes the state of the player object with the specified nyugyoku scores.
+   * @param sfen SFEN of the initial position
+   * @param drawTurn Total move count at which the game is drawn.
+   * @param nyugyokuScoreBlack Points Black needs for nyugyoku (from -128 to 127).
+   * @param nyugyokuScoreWhite Points White needs for nyugyoku (from -128 to 127).
+   */
+  void initialize(const std::string& sfen, int32_t drawTurn,
+                  int32_t nyugyokuScoreBlack, int32_t nyugyokuScoreWhite);
 
   /**
    * Gets the next turn color.
@@ -78,19 +92,31 @@ class Player {
       bool equally, int32_t candidateWidth, float temperature, float noise);
 
   /**
-   * Waits until the search completes.
-   * @param visits Search visit count
-   * @param playouts Search playout count
-   * @param timelimit Time to wait (seconds)
-   * @param stop true to stop the search
+   * Wait for the search to finish.
+   * @param visits Target search visit count.
+   * @param timelimit Maximum wait time in seconds.
+   * @param stop True to stop the search.
    */
-  void waitEvaluation(int32_t visits, int32_t playouts, float timelimit, bool stop);
+  void waitEvaluation(int32_t visits, float timelimit, bool stop);
 
   /**
-   * Gets the list of candidate moves.
-   * @return List of candidate moves
+   * Request stopping and wake threads waiting for search results.
+   */
+  void stopEvaluation();
+
+  /**
+   * Get the candidate moves.
+   * @return Candidate move list.
    */
   std::vector<Candidate> getCandidates();
+
+  /**
+   * Return the policy and search evaluation of the current position.
+   * @param value Output for the current position's search evaluation from Black's perspective.
+   * @param remainingTurns Output for the predicted moves remaining from the current position.
+   * @return Moves and their predicted probabilities.
+   */
+  std::vector<std::pair<Move, float>> getPolicyMoves(float& value, float& remainingTurns);
 
   /**
    * Gets the visit count of the root node.
@@ -100,7 +126,7 @@ class Player {
 
   /**
    * Copies the board state to the specified board object.
-   * @param board Board object
+   * @param board Destination for the current position
    */
   void copyBoardTo(Board* board);
 
@@ -113,7 +139,7 @@ class Player {
   /**
    * Writes the state of the player object to an output stream.
    * @param os Output stream
-   * @param player Player object
+   * @param player Player whose state is written
    * @return Output stream
    */
   friend std::ostream& operator<<(std::ostream& os, Player& player) {
@@ -173,6 +199,16 @@ class Player {
   std::thread _updateThread;
 
   /**
+   * Points Black needs for nyugyoku, specified at construction.
+   */
+  const int32_t _defaultNyugyokuScoreBlack;
+
+  /**
+   * Points White needs for nyugyoku, specified at construction.
+   */
+  const int32_t _defaultNyugyokuScoreWhite;
+
+  /**
    * Object that manages search nodes.
    */
   MctsManager _manager;
@@ -183,9 +219,14 @@ class Player {
   MctsNode* _root;
 
   /**
-   * Maximum visit count for a node.
+   * Maximum node visit count.
    */
   int32_t _searchMaxVisits;
+
+  /**
+   * Evaluation queue limit, validated for size overflow at construction.
+   */
+  int32_t _maxEvaluatingSize;
 
   /**
    * Depth for long-sequence checkmate search.
@@ -223,7 +264,17 @@ class Player {
   int32_t _runnings;
 
   /**
-   * true if the search is paused.
+   * Number of nodes being updated.
+   */
+  int32_t _updatingNodes;
+
+  /**
+   * Inference requests awaiting callback completion; protected by _mutex.
+   */
+  std::size_t _pendingInferences;
+
+  /**
+   * True while the search is paused.
    */
   bool _paused;
 
@@ -233,7 +284,17 @@ class Player {
   bool _stopped;
 
   /**
-   * true if the search is terminated.
+   * True after an explicit external stop request.
+   */
+  bool _stopRequested;
+
+  /**
+   * Sequence number of normal or explicit stops; protected by _mutex.
+   */
+  uint64_t _stopSequence;
+
+  /**
+   * True if the search has terminated.
    */
   bool _terminated;
 
@@ -241,6 +302,11 @@ class Player {
    * true if the search is canceled.
    */
   std::atomic<bool> _canceled;
+
+  /**
+   * True to re-register unstarted checkmate searches on resume (protected by _mutex).
+   */
+  bool _checkmateRescan;
 
   /**
    * List of node objects being evaluated.
@@ -258,9 +324,33 @@ class Player {
   void _runSearch();
 
   /**
-   * Expands the search tree.
+   * Abort running searches and defer unstarted PN searches to re-registration on the next resume.
+   * Call this function while holding _mutex.
+   */
+  void _cancelSearch();
+
+  /**
+   * Return true if all search work is idle.
+   * Call this method while holding the synchronization mutex.
+   * @return True if all search work is idle.
+   */
+  bool _isSearchIdle() const;
+
+  /**
+   * Expand the search tree.
    */
   void _runExpand();
+
+  /**
+   * Submit an inference request while tracking callback completion.
+   * @param node Node to evaluate.
+   */
+  void _submitInference(MctsNode* node);
+
+  /**
+   * Record inference completion or submission failure and notify waiting threads.
+   */
+  void _finishInference();
 
   /**
    * Executes checkmate search.

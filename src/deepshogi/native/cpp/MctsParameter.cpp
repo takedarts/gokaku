@@ -1,23 +1,40 @@
 #include "MctsParameter.h"
 
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+
 namespace deepshogi {
 
 /**
- * Creates a parameter object.
- * @param nyugyokuScoreBlack Score required for black's entering-king declaration
- * @param nyugyokuScoreWhite Score required for white's entering-king declaration
- * @param drawTurn Number of moves until a draw
- * @param pucbConstantInit Initial value of the constant multiplied by the PUCB confidence upper bound
- * @param pucbConstantBase Rate-of-change value of the constant multiplied by the PUCB confidence upper bound
+ * Create the parameter object.
+ * @param sennichitePenalty Penalty assigned to repetition evaluations.
+ * @param pucbConstantInit Initial PUCB exploration coefficient.
+ * @param pucbConstantBase Base controlling the PUCB exploration coefficient.
+ * @param pucbMinVisitsRate Minimum visit ratio for prioritizing PUCB children.
  */
 MctsParameter::MctsParameter(
-    int32_t nyugyokuScoreBlack, int32_t nyugyokuScoreWhite, int32_t drawTurn,
-    float pucbConstantInit, float pucbConstantBase)
-    : _nyugyokuScoreBlack(nyugyokuScoreBlack),
-      _nyugyokuScoreWhite(nyugyokuScoreWhite),
-      _drawTurn(drawTurn),
-      _pucbConstantInit(pucbConstantInit),
-      _pucbConstantBase(pucbConstantBase) {
+    float sennichitePenalty, float pucbConstantInit,
+    float pucbConstantBase, float pucbMinVisitsRate)
+    : _sennichitePenalty(std::max(sennichitePenalty, 0.0f)),
+      _pucbConstantInit(std::max(pucbConstantInit, 0.0f)),
+      _pucbConstantBase(pucbConstantBase > 0.0f ? pucbConstantBase : 1.0f),
+      _pucbMinVisitsRate(std::max(pucbMinVisitsRate, 0.0f)) {
+  if (!std::isfinite(pucbConstantBase)) {
+    throw std::invalid_argument("pucb_constant_base must be finite.");
+  }
+
+  if (!std::isfinite(sennichitePenalty)) {
+    throw std::invalid_argument("sennichite_penalty must be finite.");
+  }
+
+  if (!std::isfinite(pucbConstantInit)) {
+    throw std::invalid_argument("pucb_constant_init must be finite.");
+  }
+
+  if (!std::isfinite(pucbMinVisitsRate)) {
+    throw std::invalid_argument("pucb_min_visits_rate must be finite.");
+  }
 }
 
 }  // namespace deepshogi

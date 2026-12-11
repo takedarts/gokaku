@@ -1,22 +1,26 @@
 import logging
 import math
 import random
+import time
+from threading import Event
 from typing import Dict, List, Tuple
 
 from .board import Board, is_hand_position
-from .config import (BOARD_SIZE, COLOR_BLACK, COLOR_NONE, COLOR_WHITE,
+from .config import (BOARD_SIZE, COLOR_NONE,
                      DEFAULT_ALLOWED_REPEATS, DEFAULT_CHECK_NODE_DEPTH,
                      DEFAULT_CHECK_SEARCH_DEPTH, DEFAULT_CHECK_SEARCH_NODE,
                      DEFAULT_DRAW_TURN, DEFAULT_INITIAL_SFEN,
                      DEFAULT_MAX_VISITS, DEFAULT_NYUGYOKU_SCORES,
                      DEFAULT_PUCB_CONSTANT_BASE, DEFAULT_PUCB_CONSTANT_INIT,
-                     RESULT_MAX_MOVES, RESULT_NONE, RESULT_NYUGYOKU,
-                     RESULT_SENNICHITE, RESULT_TSUMI, get_color_name,
-                     get_opposite_color)
+                     DEFAULT_PUCB_MIN_VISITS_RATE, RESULT_MAX_MOVES,
+                     RESULT_NONE, RESULT_NYUGYOKU, RESULT_SENNICHITE,
+                     RESULT_TSUMI, get_color_name, get_opposite_color)
 from .exception import ShogiException
 from .native import NativePlayer
 from .processor import Processor
 from .psfen import convert_sfen_to_psfen
+from .validation import (INT32_MAX, validate_nonnegative_float, validate_positive_float,
+                         validate_positive_int)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -39,6 +43,7 @@ def parse_move16(move: int) -> Tuple[Tuple[int, int], Tuple[int, int], bool]:
 
 
 class Candidate(object):
+    '''Hold a candidate move, its evaluation, and its principal variation.'''
     def __init__(
         self,
         src: Tuple[int, int],
@@ -46,31 +51,31 @@ class Candidate(object):
         promote: bool,
         color: int,
         visits: int,
-        playouts: int,
         policy: float,
         value: float,
+        remaining_turns: float,
         variations: List[int],
     ) -> None:
-        '''Initialize candidate move object.
+        '''Initialize a candidate move.
         Args:
-            src (Tuple[int, int]): Source coordinates
-            dst (Tuple[int, int]): Destination coordinates
-            promote (bool): True if promote
-            color (int): Side to move
-            visits (int): Number of visits
-            playouts (int): Number of playouts
-            policy (float): Expected move probability
-            value (float): Predicted win rate
-            variations (List[int]): Expected sequence (move representation)
+            src (Tuple[int, int]): Source coordinates.
+            dst (Tuple[int, int]): Destination coordinates.
+            promote (bool): True if the move promotes the piece.
+            color (int): Player color.
+            visits (int): Visit count.
+            policy (float): Predicted move probability.
+            value (float): Predicted outcome value.
+            remaining_turns (float): Predicted moves remaining until the game ends.
+            variations (List[int]): Principal variation as 16-bit move encodings.
         '''
         self.src = src
         self.dst = dst
         self.promote = promote
         self.color = color
         self.visits = visits
-        self.playouts = playouts
         self.policy = policy
         self.value = value
+        self.remaining_turns = max(remaining_turns, 0.0)
         self.variations = [parse_move16(v) for v in variations]
 
         if math.isnan(self.policy):
@@ -91,28 +96,37 @@ class Candidate(object):
 
     @property
     def win_chance_lcb(self) -> float:
-        '''Returns the lower confidence bound of the win rate.
+        '''Return the lower confidence bound of the win probability.
         Returns:
-            float: Lower confidence bound of the win rate
+            float: Lower confidence bound of the win probability.
         '''
         return self.value_lcb * self.color * 0.5 + 0.5
 
     def __str__(self) -> str:
+        '''Return a readable description of the candidate as str.
+        Returns:
+            str: Formatted candidate evaluation and principal variation.
+        '''
         return (
             f'Candidate('
             f'src={self.src}, dst={self.dst}, promote={self.promote},'
             f' color={get_color_name(self.color)},'
-            f' visits={self.visits}, playouts={self.playouts}, policy={self.policy:.2f},'
+            f' visits={self.visits}, policy={self.policy:.2f},'
             f' value={self.value:.3f}, value_lcb={self.value_lcb:.3f},'
+            f' remaining_turns={self.remaining_turns:.1f},'
             f' win_chance={self.win_chance:.3f}, win_chance_lcb={self.win_chance_lcb:.3f},'
             f' variations={self.variations})')
 
     def __repr__(self) -> str:
+        '''Return the candidate representation as str.
+        Returns:
+            str: Formatted candidate evaluation and principal variation.
+        '''
         return str(self)
 
 
 class Referee(object):
-    '''Class to judge game results.'''
+    '''Determine game results.'''
 
     def __init__(
         self,
@@ -122,38 +136,40 @@ class Referee(object):
         '''Initialize referee object.
         Args:
             allowed_repeats (int): Allowed number of repeats of the same position (default is 3)
-            draw_turn (int): Number of moves for a draw (default is 512)
+            draw_turn (int): Number of moves for a draw (default is 512).
         '''
         self.allowed_repeats = allowed_repeats
         self.draw_turn = draw_turn
 
         self.board_repeats: Dict[bytes, Tuple[int, int]] = {}
-        self.check_counts = [0, 0]
+        self.check_history: Dict[int, Tuple[int, bool]] = {}
 
     def clear(self) -> None:
         '''Clear the state.'''
         self.board_repeats.clear()
-        self.check_counts = [0, 0]
+        self.check_history.clear()
 
     def update(self, board: Board) -> None:
-        '''Update the state.'''
+        '''Register the position and whether the move leading to it was a check.
+        Args:
+            board (Board): Position to register in the history.
+        '''
         # Register the current board position in the history
         repeat_key = convert_sfen_to_psfen(board.get_sfen())
         repeat_values = self.board_repeats.get(repeat_key, (0, board.get_turn()))
         self.board_repeats[repeat_key] = (repeat_values[0] + 1, repeat_values[1])
 
-        # If in check, count consecutive checks
-        color_index = 0 if board.get_color() == COLOR_WHITE else 1
+        # Store whether the move by the opponent of the side to move was a check
+        self.check_history[board.get_turn()] = (
+            get_opposite_color(board.get_color()), board.is_check())
 
-        if board.is_check():
-            self.check_counts[color_index] += 1
-        else:
-            self.check_counts[color_index] = 0
-
-    def judge(self, board: Board) -> Tuple[bool, int, int]:
+    def judge(
+        self, board: Board, previous_board: Board | None = None,
+    ) -> Tuple[bool, int, int]:
         '''Judge the game result.
         Args:
             board (Board): Board data
+            previous_board (Board | None): Unregistered position immediately before a trial move
         Returns:
             Tuple[bool, int, int]: True if the game is over, winner's side, end reason
         '''
@@ -165,25 +181,38 @@ class Referee(object):
         if board.is_nyugyoku():
             return True, board.get_color(), RESULT_NYUGYOKU
 
-        # If the number of moves exceeds the draw threshold, judge as a draw
-        if board.get_turn() >= self.draw_turn:
-            return True, COLOR_NONE, RESULT_MAX_MOVES
-
         # Judge whether it is repetition (sennichite)
         repeat_key = convert_sfen_to_psfen(board.get_sfen())
-        repeat_values = self.board_repeats.get(repeat_key, (0, board.get_turn()))
+        current_turn = board.get_turn()
+        repeat_values = self.board_repeats.get(repeat_key, (0, current_turn))
         repeat_count, repeat_turn = repeat_values
-        sennichite = (repeat_count >= self.allowed_repeats)
 
-        if sennichite:
-            color_index = 0 if board.get_color() == COLOR_WHITE else 1
-            check_count = self.check_counts[color_index]
-            sennichioute = (check_count >= (board.get_turn() - repeat_turn) // 2)
+        if repeat_count >= self.allowed_repeats:
+            # Add the judged position and the unregistered position before the trial move
+            # only for this judgment
+            pending = {current_turn: (get_opposite_color(board.get_color()), board.is_check())}
+            if previous_board is not None:
+                pending[previous_board.get_turn()] = (
+                    get_opposite_color(previous_board.get_color()), previous_board.is_check())
 
-            if sennichioute:
-                return True, board.get_color(), RESULT_SENNICHITE
-            else:
-                return True, COLOR_NONE, RESULT_SENNICHITE
+            # Check all moves of each side, excluding the move to the first identical position
+            checking_colors: set[int] = set()
+            other_colors: set[int] = set()
+            for turn in range(repeat_turn + 1, current_turn + 1):
+                entry = pending.get(turn, self.check_history.get(turn))
+                if entry is None:
+                    return True, COLOR_NONE, RESULT_SENNICHITE
+                color, check = entry
+                (checking_colors if check else other_colors).add(color)
+
+            # If exactly one side kept checking, the opponent of that side wins
+            continuous = checking_colors - other_colors
+            winner = get_opposite_color(continuous.pop()) if len(continuous) == 1 else COLOR_NONE
+            return True, winner, RESULT_SENNICHITE
+
+        # If no repetition occurs and the maximum move count is reached, judge as a draw
+        if current_turn >= self.draw_turn:
+            return True, COLOR_NONE, RESULT_MAX_MOVES
 
         # Otherwise, judge that the game is ongoing
         return False, COLOR_NONE, RESULT_NONE
@@ -202,6 +231,7 @@ class Referee(object):
 
 
 class Player(object):
+    '''Coordinate native search with game adjudication.'''
     def __init__(
         self,
         processor: Processor,
@@ -209,58 +239,77 @@ class Player(object):
         max_visits: int = DEFAULT_MAX_VISITS,
         initial_sfen: str = DEFAULT_INITIAL_SFEN,
         nyugyoku_scores: Tuple[int, int] = DEFAULT_NYUGYOKU_SCORES,
-        draw_turn: int = DEFAULT_DRAW_TURN,
+        sennichite_penalty: float = 0.0,
         check_search_depth: int = DEFAULT_CHECK_SEARCH_DEPTH,
         check_search_node: int = DEFAULT_CHECK_SEARCH_NODE,
         check_node_depth: int = DEFAULT_CHECK_NODE_DEPTH,
         pucb_constant_init: float = DEFAULT_PUCB_CONSTANT_INIT,
         pucb_constant_base: float = DEFAULT_PUCB_CONSTANT_BASE,
+        pucb_min_visits_rate: float = DEFAULT_PUCB_MIN_VISITS_RATE,
         allowed_repeats: int = DEFAULT_ALLOWED_REPEATS,
-        check_next_repeats: bool = True,
     ) -> None:
-        '''Initialize player object.
+        '''Initialize the player.
         Args:
-            processor (Processor): Processor management object
-            threads (int): Number of threads to use
-            max_visits (int): Maximum number of visits for search
-            initial_sfen (str): Initial board in SFEN format
-            nyugyoku_scores (Tuple[int, int]): Points required for nyugyoku declaration
-            draw_turn (int): Number of turns for a draw
-            check_search_depth (int): Depth for checkmate search
-            check_search_node (int): Number of nodes for checkmate search
-            check_node_depth (int): Maximum depth of nodes for checkmate search
-            pucb_constant_init (float): Initial value applied to PUCB upper confidence bound
-            pucb_constant_base (float): Base value applied to PUCB upper confidence bound
-            allowed_repeats (int): Allowed number of repeats of the same position (default is 3)
-            check_next_repeats (bool): True to judge repetition for the next side to move
+            processor (Processor): Inference processor.
+            threads (int): Number of search threads.
+            max_visits (int): Maximum node visit count.
+            initial_sfen (str): Initial board in SFEN format.
+            nyugyoku_scores (Tuple[int, int]): Points required for entering-king declarations.
+            sennichite_penalty (float): Finite repetition penalty; negative values are clamped to
+                zero.
+            check_search_depth (int): Checkmate search depth.
+            check_search_node (int): Checkmate node capacity.
+            check_node_depth (int): Node depth at which to search for checkmate.
+            pucb_constant_init (float): Initial PUCB coefficient.
+            pucb_constant_base (float): PUCB base; must remain finite and positive as a 32-bit
+                float.
+            pucb_min_visits_rate (float): Minimum visit ratio for prioritizing PUCB children.
+            allowed_repeats (int): Allowed repetitions of the same position (default: three).
         '''
+        # Reject unusable search configurations before constructing the native player.
+        validate_positive_int('threads', threads)
+        validate_positive_int('max_visits', max_visits)
+        validate_positive_float('pucb_constant_base', pucb_constant_base)
+
         # Keep a reference to the processor object so it is not destroyed
         self.processor = processor
 
-        # Create native object
+        # Create the native object.
         self.native = NativePlayer(
-            processor.native, threads, max_visits, nyugyoku_scores, draw_turn,
-            check_search_depth, check_search_node, check_node_depth,
-            pucb_constant_init, pucb_constant_base)
+            processor.native, threads, max_visits, nyugyoku_scores,
+            sennichite_penalty, check_search_depth, check_search_node, check_node_depth,
+            pucb_constant_init, pucb_constant_base, pucb_min_visits_rate)
 
-        self.native.initialize(initial_sfen)
+        # Use the same clamped penalty as native code when evaluating terminal positions.
+        self.sennichite_penalty = max(sennichite_penalty, 0.0)
 
-        # Create referee object for the game
-        self.referee = Referee(
-            allowed_repeats=allowed_repeats, draw_turn=draw_turn)
-        self.check_next_repeats = check_next_repeats
+        # Create the game referee.
+        self.referee = Referee(allowed_repeats=allowed_repeats)
 
-    def initialize(self, sfen: str = DEFAULT_INITIAL_SFEN) -> None:
+        # Set the initial position and default draw limit.
+        self.initialize(initial_sfen)
+
+    def initialize(
+        self,
+        sfen: str = DEFAULT_INITIAL_SFEN,
+        draw_turn: int = DEFAULT_DRAW_TURN,
+        *,
+        nyugyoku_scores: Tuple[int, int] | None = None,
+    ) -> None:
         '''Initialize state.
         Args:
             sfen (str): Initial board in SFEN format
+            draw_turn (int): Total move count at which the game is drawn.
+            nyugyoku_scores (Tuple[int, int] | None): Points Black and White need for nyugyoku.
+                If omitted, the scores given when the player was created are used.
         '''
-        # Stop if pondering
-        self.native.wait_evaluation(0, 0, 0.0, True)
+        # Stop pondering if it is active.
+        self.native.wait_evaluation(0, 0.0, True)
 
-        # Initialize
-        self.native.initialize(sfen)
+        # Update the referee state after the position and game conditions are initialized
+        self.native.initialize(sfen, draw_turn, nyugyoku_scores)
         self.referee.clear()
+        self.referee.draw_turn = draw_turn
 
     def play(
         self,
@@ -269,179 +318,292 @@ class Player(object):
         promote: bool = False,
         piece: int | None = None,
     ) -> Tuple[Tuple[int, int], Tuple[int, int], bool]:
-        '''Move a piece.
-        Return the move information (source, destination, True if promote).
+        '''Play a move.
+        Return the source coordinates, destination coordinates, and promotion flag.
         Args:
-            src (Tuple[int, int]): Source coordinates
-            dst (Tuple[int, int]): Destination coordinates
-            promote (bool): True if promote
-            piece (int): Type of piece after moving
+            src (Tuple[int, int]): Source coordinates.
+            dst (Tuple[int, int]): Destination coordinates.
+            promote (bool): True to promote.
+            piece (int | None): Piece type after the move.
         Returns:
-            Tuple[Tuple[int, int], Tuple[int, int], bool]: Move information
+            Tuple[Tuple[int, int], Tuple[int, int], bool]: Source, destination, and promotion flag.
         '''
-        # If the type of piece after moving is specified,
-        # determine whether to promote based on the piece type
+        # Save the previous board to determine promotion and record successful moves.
+        board = self.get_board()
+
+        # Infer promotion from the requested piece type after the move.
         if piece is not None and not is_hand_position(src):
-            promote = (self.get_board().get_piece(src) != piece)
+            promote = (board.get_piece(src) != piece)
 
-        # Update the repetition judgment object
-        self.referee.update(self.get_board())
-
-        # Move the piece
+        # Play the move.
         self.native.play(src, dst, promote)
+
+        # Record the previous board for repetition checks only after a successful move.
+        self.referee.update(board)
 
         return src, dst, promote
 
-    def get_random(
+    def get_random_candidate(
         self,
         width: int = 16,
         timelimit: float = 120.0,
         temperature: float = 1.0,
+        noise: float = 0.0,
         delta: float = 0.1,
         ponder: bool = False,
-    ) -> Candidate:
-        '''Return a random move.
+        stop_event: Event | None = None,
+    ) -> Candidate | None:
+        '''Return a candidate sampled from the policy distribution.
         Args:
-            width (int): Number of candidate moves
-            timelimit (float): Time limit (seconds)
-            temperature (float): Temperature parameter
-            delta (float): Allowable win rate drop
-            ponder (bool): True to continue searching
+            width (int): Number of candidate moves.
+            timelimit (float): Time limit in seconds.
+            temperature (float): Temperature parameter.
+            noise (float): Strength of Gumbel noise during search.
+            delta (float): Acceptable drop in win probability (finite and nonnegative).
+            ponder (bool): True to continue searching.
+            stop_event (Event | None): Optional event requesting cancellation.
         Returns:
-            Candidate: Candidate move
+            Candidate | None: Selected candidate move, or None if no legal move avoids repetition.
+        Raises:
+            ValueError: If delta is not finite or is negative.
         '''
-        # Evaluate the board
-        self.native.start_evaluation(True, width, 1.0, 0.0)
-        self.native.wait_evaluation(width + 1, 0, timelimit, not ponder)
+        # Validate the tolerance used to compare win probabilities before the native search
+        validate_nonnegative_float('delta', delta)
 
-        # Create a list of candidate moves
-        candidates = [Candidate(*c) for c in self.native.get_candidates()]
+        # Evaluate the position.
+        if stop_event is None or not stop_event.is_set():
+            self.native.start_evaluation(True, width, 1.0, noise)
+
+            # Notify stopping after startup if a stop request raced with startup.
+            if stop_event is not None and stop_event.is_set():
+                self.stop_evaluation()
+
+            self.native.wait_evaluation(width + 1, timelimit, not ponder)
+
+        # Exclude candidates that repeat game history before comparing win probabilities
+        candidates = self._get_random_candidates()
+        if not candidates:
+            return None
 
         # Get the maximum predicted win rate
         max_win_chance = max(c.win_chance for c in candidates)
 
-        # Exclude candidate moves whose predicted win rate is more than delta below the maximum
+        # Keep only candidates within the tolerance of the maximum win probability
         candidates = [
             c for c in candidates if c.win_chance >= max_win_chance - delta]
 
-        # Convert policy values to selection probabilities
-        probs = [c.policy**(1 / max(temperature, 1e-3)) for c in candidates]
+        # Scale the largest weight to one to prevent all weights vanishing at low temperatures.
+        max_policy = max(c.policy for c in candidates)
+        if max_policy > 0.0:
+            temperature_power = 1.0 / max(temperature, 1e-3)
+            probs = [(c.policy / max_policy)**temperature_power for c in candidates]
+        else:
+            # Choose uniformly among remaining candidates when policies contain no preference.
+            probs = [1.0] * len(candidates)
 
-        # Return a randomly selected candidate move
-        return random.choices(candidates, weights=probs, k=1)[0]
+        # Randomly select a candidate.
+        candidate = random.choices(candidates, weights=probs, k=1)[0]
+
+        # Output log
+        if LOGGER.isEnabledFor(logging.DEBUG):
+            LOGGER.debug(
+                'Random: %d candidates, max_win_chance=%.3f, delta=%.3f, temperature=%.3f',
+                len(candidates), max_win_chance, delta, temperature)
+            LOGGER.debug(candidate)
+
+        return candidate
+
+    def _get_random_candidates(self) -> List[Candidate]:
+        '''Get candidates for a random move that do not return to an earlier position.
+        Returns:
+            List[Candidate]: Search candidates, one fallback move, or an empty list if none.
+        '''
+        # Without earlier positions, the search candidates can be used as is
+        candidates = [Candidate(*c) for c in self.native.get_candidates()]
+        if candidates and not self.referee.board_repeats:
+            return candidates
+
+        board = self.get_board()
+
+        def is_new_position(move: Tuple[Tuple[int, int], Tuple[int, int], bool]) -> bool:
+            '''Play a trial move on a board copy and check whether the result is in the history.
+            Args:
+                move (Tuple[Tuple[int, int], Tuple[int, int], bool]): Legal move to try.
+            Returns:
+                bool: True if the position after the move has not appeared.
+            '''
+            result = board.play(*move)
+            try:
+                return self.referee.get_repeats(board) == 0
+            finally:
+                board.undo(*result)
+
+        # Use the remaining search candidates if any
+        candidates = [c for c in candidates if is_new_position((c.src, c.dst, c.promote))]
+        if candidates:
+            return candidates
+
+        # Search for a nonrepeating fallback from the highest-policy moves, including those
+        # outside the search width
+        value, remaining_turns, policy_moves = self.native.get_policy_moves()
+        ordered_moves = sorted(policy_moves, key=lambda item: item[1], reverse=True)
+        policy_choices = (parse_move16(code) for code, _ in ordered_moves)
+        move = next((choice for choice in policy_choices if is_new_position(choice)), None)
+
+        # If none can be chosen from the policy, check all legal moves including unpromotions
+        if move is None:
+            legal_moves = board.get_legal_moves(remove_unpromote=False)
+            move = next((choice for choice in legal_moves if is_new_position(choice)), None)
+        if move is None:
+            return []
+
+        return [Candidate(*move, board.get_color(), 0, 1.0, value, remaining_turns - 1, [])]
 
     def evaluate(
         self,
         visits: int,
-        playouts: int = 0,
         timelimit: float = 120.0,
         equally: bool = False,
         criterion: str = 'value',
         candidate_width: int = 0,
         temperature: float = 1.0,
         noise: float = 0.0,
-        sennichite_penalty: float = 0.0,
         ponder: bool = False,
+        extends: int = 0,
+        stop_event: Event | None = None,
     ) -> List[Candidate]:
         '''Evaluate the board.
+        Wait without a deadline until the first visit or confirmed checkmate.
+        Cap extension visit targets at the signed 32-bit integer limit.
         Args:
-            visits (int): Target number of visits
-            playouts (int): Target number of playouts
-            timelimit (float): Time limit (seconds)
-            equally (bool): True to make the number of searches equal, False to use UCB or PUCB
-            criterion (str): Criterion for prioritizing candidate moves ('value' or 'visits')
-            candidate_width (int): Search width for candidate moves (if 0, width is automatically adjusted)
-            temperature (float): Temperature parameter for search
-            noise (float): Strength of Gumbel noise for search
-            sennichite_penalty (float): Penalty to set for repetition (sennichite) evaluation
-            ponder (bool): True to continue searching
+            visits (int): Target node visit count.
+            timelimit (float): Time limit in seconds, including extensions.
+            equally (bool): True for equal visits; False for PUCB selection.
+            criterion (str): Candidate ranking criterion: 'value' or 'visits'.
+            candidate_width (int): Candidate search width (zero selects it automatically).
+            temperature (float): Search temperature.
+            noise (float): Gumbel noise strength.
+            ponder (bool): True to continue searching.
+            extends (int): Maximum number of search extensions.
+            stop_event (Event | None): Stop notification for this search.
         Returns:
-            List[Candidate]: List of candidate moves
+            List[Candidate]: Candidate moves.
         '''
-        # Evaluate the board
-        LOGGER.debug(
-            'Evaluation: %d visits, %d playouts, %.1f seconds',
-            visits, playouts, timelimit)
-        self.native.start_evaluation(equally, candidate_width, temperature, noise)
-        self.native.wait_evaluation(visits, playouts, timelimit, not ponder)
+        # Set the shared deadline and visit increment for search extensions.
+        deadline = time.monotonic() + timelimit
+        additional_visits = max(visits // 2, 1)
+        candidates: List[Candidate] = []
+        repeats = 0
 
-        # Create a list of candidate moves
-        candidates = [Candidate(*c) for c in self.native.get_candidates()]
+        # Clamp the extension limit to zero or greater.
+        extends = max(extends, 0)
 
-        # Judge the game result and reflect it in the evaluation value
-        for candidate in candidates:
-            # Create a board after making the candidate move
-            board = self.get_board()
-            board.play(candidate.src, candidate.dst, candidate.promote)
+        # Run the initial search and at most the requested number of extensions.
+        while repeats <= extends:
+            # Honor stop requests before starting or extending a search.
+            if stop_event is not None and stop_event.is_set():
+                break
 
-            # Judge the end of the game on the board after making the candidate move
-            game_over, winner, result = self.referee.judge(board)
+            # Skip extensions when less than one second remains.
+            remaining_time = max(deadline - time.monotonic(), 0.0)
 
-            # If the game is over, set the winner's side as the evaluation value
-            # If it is a draw (sennichite), set the specified penalty
-            if game_over:
-                if result == RESULT_SENNICHITE and winner == COLOR_NONE:
-                    value = get_opposite_color(candidate.color) * sennichite_penalty
-                else:
-                    value = winner
+            if repeats > 0 and remaining_time < 1.0:
+                break
 
-                candidate.value = value
-                candidate.value_lcb = value
-                continue
+            # Keep extended visit targets within the int32_t range used by native waits.
+            target_visits = min(visits + repeats * additional_visits, INT32_MAX)
 
-            # If not judging repetition for the next side to move, proceed to the next
-            # candidate move
-            if not self.check_next_repeats:
-                continue
+            # Evaluate the position.
+            LOGGER.debug('Evaluation: %d visits, %.1f seconds', target_visits, remaining_time)
+            self.native.start_evaluation(equally, candidate_width, temperature, noise)
 
-            # If it is a draw (sennichite) for the next side to move, also set the specified penalty
-            next_board = Board()
+            # Preserve stop requests even if native startup clears its stopped state.
+            if stop_event is not None and stop_event.is_set():
+                self.stop_evaluation()
 
-            for move in board.get_legal_moves():
-                next_board.copy_from(board)
-                next_board.play(*move)
+            # Include time spent waiting for search startup in the time limit.
+            remaining_time = max(deadline - time.monotonic(), 0.0)
+            self.native.wait_evaluation(target_visits, remaining_time, not ponder)
 
-                repeats = self.referee.get_repeats(next_board)
+            # Build the candidate list.
+            candidates = [Candidate(*c) for c in self.native.get_candidates()]
 
-                if repeats < self.referee.allowed_repeats:
-                    continue
-                elif candidate.color == COLOR_BLACK:
-                    candidate.value = min(candidate.value, -1 * sennichite_penalty)
-                    candidate.value_lcb = min(candidate.value_lcb, -1 * sennichite_penalty)
-                    break
-                else:
-                    candidate.value = max(candidate.value, sennichite_penalty)
-                    candidate.value_lcb = max(candidate.value_lcb, sennichite_penalty)
-                    break
+            # Do not extend the search if no candidates are available.
+            if not candidates:
+                break
 
-        # Sort candidate moves
-        if criterion == 'visits':
-            candidates.sort(key=lambda cand: cand.visits, reverse=True)
-        else:
-            candidates.sort(key=lambda cand: cand.win_chance_lcb, reverse=True)
-
-        # Output logs
-        if LOGGER.isEnabledFor(logging.DEBUG):
-            LOGGER.debug(
-                'Evaluation: %d visits, %d playouts (batch fill rate=%.2f, cache hit rate=%.2f)',
-                sum(c.visits for c in candidates),
-                sum(c.playouts for c in candidates),
-                self.processor.get_batch_fill_rate(),
-                self.processor.get_cache_hit_rate())
+            # Keep the position before the trial moves and reflect adjudicated game results in the
+            # evaluations.
+            previous_board = self.get_board()
             for candidate in candidates:
-                LOGGER.debug(candidate)
+                # Skip further candidate adjudication after stopping.
+                if stop_event is not None and stop_event.is_set():
+                    break
 
-        # Return the list of candidate moves
+                # Create a board after making the candidate move
+                next_board = self.get_board()
+                next_board.play(candidate.src, candidate.dst, candidate.promote)
+
+                # Judge the end of the game on the board after making the candidate move
+                game_over, winner, result = self.referee.judge(
+                    next_board, previous_board=previous_board)
+
+                # Use the winner's color as the evaluation when the game has ended.
+                if game_over:
+                    if result == RESULT_SENNICHITE and winner == COLOR_NONE:
+                        value = get_opposite_color(candidate.color) * self.sennichite_penalty
+                    else:
+                        value = winner
+
+                    candidate.value = value
+                    candidate.value_lcb = value
+
+            # Sort the candidates.
+            if criterion == 'visits':
+                candidates.sort(key=lambda cand: cand.visits, reverse=True)
+            else:
+                candidates.sort(key=lambda cand: cand.win_chance_lcb, reverse=True)
+
+            # Return available results without starting another search after stopping.
+            if stop_event is not None and stop_event.is_set():
+                break
+
+            # Output log
+            if LOGGER.isEnabledFor(logging.DEBUG):
+                LOGGER.debug(
+                    'Evaluation: %d visits (batch fill rate=%.2f, cache hit rate=%.2f)',
+                    sum(c.visits for c in candidates),
+                    self.processor.get_batch_fill_rate(),
+                    self.processor.get_cache_hit_rate())
+                for candidate in candidates:
+                    LOGGER.debug(candidate)
+
+            # Stop extending once the visit target reaches the integer limit.
+            if target_visits == INT32_MAX:
+                break
+
+            # Stop if the selected move's win probability is outside the extension range.
+            if not (0.05 < candidates[0].win_chance < 0.95):
+                break
+
+            # Stop unless another candidate has at least two thirds of the selected move's visits.
+            if not any(c.visits * 3 >= candidates[0].visits * 2 for c in candidates[1:]):
+                break
+
+            # Advance the extension counter.
+            repeats += 1
+
+        # Return the candidate list.
         return candidates
 
     def stop_evaluation(self) -> None:
-        '''Stop if pondering.'''
-        self.native.wait_evaluation(0, 0, 0.0, True)
+        '''Request stopping and wake native search waits; return None.'''
+        self.native.stop_evaluation()
 
     def get_color(self) -> int:
         '''Return the side to move.
         Returns:
-            int: Side to move
+            int: Side to move.
         '''
         return self.native.get_color()
 

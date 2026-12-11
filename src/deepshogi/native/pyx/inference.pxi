@@ -1,14 +1,17 @@
-from typing import List
+from typing import List, Tuple
 
 from libc.stdint cimport int32_t
+from libcpp.string cimport string
+from libcpp.utility cimport pair
 from libcpp.vector cimport vector
 
 import numpy
 cimport numpy
 
-from deepshogi.config import MODEL_INPUT_PACK_SIZE, MODEL_OUTPUT_PACK_SIZE, MODEL_OUTPUT_SIZE
-
+from deepshogi.config import MODEL_OUTPUT_PACK_SIZE, MODEL_OUTPUT_SIZE
+from deepshogi.validation import validate_device_ids, validate_inference_sizes
 from pyx.inference cimport InferenceModel, InferenceProcessor
+from pyx.move cimport Move
 
 
 cdef class NativeInferenceModel:
@@ -16,9 +19,9 @@ cdef class NativeInferenceModel:
 
     @staticmethod
     def get_available_gpus() -> List[int]:
-        '''Returns the list of available GPU indices.
+        '''Return the IDs of available GPUs.
         Returns:
-            list[int]: List of GPU indices
+            list[int]: Available GPU IDs.
         '''
         return InferenceModel.getAvailableGPUs()
 
@@ -55,16 +58,9 @@ cdef class NativeInferenceModel:
 
         return outputs
 
-    def is_cuda(self) -> bool:
-        '''Returns whether CUDA is being used.
-        Returns:
-            bool: True if CUDA is being used
-        '''
-        return self.model.isCuda()
-
 
 cdef class NativeInferenceProcessor:
-    cdef InferenceProcessor *processor
+    cdef InferenceProcessor* processor
 
     def __cinit__(
         self, model: str,
@@ -75,35 +71,63 @@ cdef class NativeInferenceProcessor:
         threads_per_gpu: int,
         cache_size: int,
     ) -> None:
-        '''Creates an inference processor object.
+        '''Create the native inference processor.
         Args:
-            model (str): Path to the model file
-            gpus (list[int]): List of GPU IDs to use
-            fp16 (bool): True to compute with FP16
-            deterministic (bool): True to make computation results reproducible
-            batch_size (int): Batch size for inference
-            threads_per_gpu (int): Number of threads per GPU
-            cache_size (int): Cache size for inference results
+            model (str): Model file path.
+            gpus (list[int]): Device IDs to use (CPU: -1).
+            fp16 (bool): True to use half precision.
+            deterministic (bool): True for reproducible results.
+            batch_size (int): Inference batch size.
+            threads_per_gpu (int): Inference threads per device.
+            cache_size (int): Inference cache capacity.
         '''
+        # Validate configuration and integer ranges before C++ conversion or thread creation.
+        validate_inference_sizes(len(gpus), batch_size, threads_per_gpu)
+        validate_device_ids(gpus, InferenceModel.getAvailableGPUs())
+
         cdef vector[int32_t] gpu_vector
         for gpu in gpus:
             gpu_vector.push_back(gpu)
 
-        self.processor = new InferenceProcessor(
-            model.encode('utf-8'), gpu_vector, fp16, deterministic,
-            batch_size, threads_per_gpu, cache_size)
+        # Convert Python arguments to C++ types, then release the GIL to load the processor.
+        cdef string model_path = model.encode('utf-8')
+        cdef bint use_fp16 = fp16
+        cdef bint use_deterministic = deterministic
+        cdef int32_t batch_size_int = batch_size
+        cdef int32_t threads_per_gpu_int = threads_per_gpu
+        cdef int32_t cache_size_int = cache_size
+        with nogil:
+            self.processor = new InferenceProcessor(
+                model_path, gpu_vector, use_fp16, use_deterministic,
+                batch_size_int, threads_per_gpu_int, cache_size_int)
 
     def __dealloc__(self) -> None:
-        del self.processor
+        '''Destroy the processor and wait for its workers to finish.'''
+        # Allow other Python threads to run while waiting for the inference workers to finish.
+        with nogil:
+            del self.processor
 
-    def predict(self, board: NativeBoard) -> float:# type: ignore
+    def predict(
+        self, board: NativeBoard, # type: ignore
+    ) -> Tuple[float, float, List[Tuple[int, float]]]:
         '''Runs inference on the given board.
         Args:
             board (NativeBoard): Board object
         Returns:
-            float: Evaluation value
+            Tuple[float, float, List[Tuple[int, float]]]:
+                Evaluation value from Black's perspective, predicted moves remaining until the
+                game ends, and a list of move codes with their predicted probabilities
         '''
-        return self.processor.predict(board.board)
+        cdef float value = 0.0
+        cdef float remaining_turns = 0.0
+        cdef vector[pair[Move, float]] policies
+
+        # Get the evaluation value, the predicted moves remaining until the game ends,
+        # and the predicted probability of each legal move
+        value = self.processor.predict(board.board, &remaining_turns, &policies)
+
+        return value, remaining_turns, [
+            (policies[i].first.getValue(), policies[i].second) for i in range(policies.size())]
 
     def execute(self, inputs: numpy.ndarray) -> numpy.ndarray:
         '''Runs inference.

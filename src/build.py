@@ -13,6 +13,10 @@ SRC_PATH = Path(__file__).parent.absolute()
 
 
 def parse_args() -> argparse.Namespace:
+    '''Parse build arguments; return argparse.Namespace.
+    Returns:
+        argparse.Namespace: Parsed command-line arguments.
+    '''
     parser = argparse.ArgumentParser(
         description='Build native codes',
         formatter_class=argparse.RawTextHelpFormatter)
@@ -30,7 +34,12 @@ def make_files(
     torch_path: str | None = None,
     debug: bool = False,
 ) -> None:
-    '''Create Config.h'''
+    '''Create Config.h
+    Args:
+        base_path (str): Native source directory relative to this build script.
+        torch_path (str | None): LibTorch directory; infer it from PyTorch when omitted.
+        debug (bool): True to generate debug compiler settings.
+    '''
     work_path = Path(__file__).parent / base_path
 
     # If the path to libtorch is not specified, infer it from `torch.__file__`
@@ -60,6 +69,8 @@ def make_files(
     cmake_text = cmake_text.replace('%PYTHON3_VERSION%', platform.python_version())
     cmake_text = cmake_text.replace('%TORCH_PATH%', torch_path)
     cmake_text = cmake_text.replace('%CPP_FILES%', cpp_files)
+    # Enable LTO in supported release builds and disable it in debug builds.
+    cmake_text = cmake_text.replace('%ENABLE_IPO%', 'OFF' if debug else 'ON')
 
     if debug:
         cmake_text = cmake_text.replace('%MSVC_CXX_FLAGS%', '/Zi /Od /utf-8')
@@ -77,7 +88,10 @@ def make_files(
 
 
 def run_cmake(path: str) -> None:
-    '''Run cmake to create the Cython library'''
+    '''Run cmake to create the Cython library
+    Args:
+        path (str): Native source directory to configure and build.
+    '''
     # Get the path to the cmake executable
     if hasattr(cmake, 'CMAKE_BIN_DIR'):
         cmake_path = os.path.join(cmake.CMAKE_BIN_DIR, 'cmake')
@@ -127,6 +141,7 @@ def run_cmake(path: str) -> None:
 
 
 def _clean(paths: List[Path]) -> None:
+    '''Remove generated paths (List[Path]) recursively; return None.'''
     for path in paths:
         if path.is_dir():
             _clean(list(path.iterdir()))
@@ -136,6 +151,7 @@ def _clean(paths: List[Path]) -> None:
 
 
 def clean(path: str) -> None:
+    '''Clean the native build at path (str); return None.'''
     work_path = Path(__file__).parent / path
     targets = [
         work_path / 'build',
@@ -149,6 +165,7 @@ def clean(path: str) -> None:
 
 
 def main() -> None:
+    '''Run the native build command; return None.'''
     args = parse_args()
     base_path = 'deepshogi/native'
 

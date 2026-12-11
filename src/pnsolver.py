@@ -10,7 +10,9 @@ from deepshogi.pnsearch import PnSearch
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description='Checkmate Solver using Proof-Number Search')
-    parser.add_argument('sfen', type=str, help='SFEN string representing the game state')
+    parser.add_argument(
+        'sfen', type=str, nargs='+',
+        help='SFEN string representing the game state (quotes are optional)')
     parser.add_argument(
         '--depth', type=int, default=31, help='Search depth for the PN search')
     parser.add_argument(
@@ -26,7 +28,8 @@ def get_move_name_suffix(
     promote: bool,
     color: int,
 ) -> Tuple[str, str, str]:
-    '''Get identification characters when there are multiple legal moves to the same position with the same piece.
+    '''Get identification characters when there are multiple legal moves to the same position
+    with the same piece.
     Args:
         src (Tuple[int, int]): Source position
         dst (Tuple[int, int]): Destination position
@@ -57,7 +60,8 @@ def get_move_text_in_japanese(
 ) -> str:
     '''Get the content of a move in Japanese notation.
     Args:
-        move (Tuple[Tuple[int, int], Tuple[int, int], bool]): Move (source position, destination position, promotion flag)
+        move (Tuple[Tuple[int, int], Tuple[int, int], bool]): Move (source position,
+            destination position, promotion flag)
         prev (Tuple[int, int]): Previous move's destination position
         board (Board): Board object to get piece information
     Returns:
@@ -127,7 +131,7 @@ def get_move_text_in_japanese(
             if len(duplicate_suffixes) < duplicate_count:
                 move_text += suffixes[i]
 
-    # Add the promotion character if it's a promotion move and "成" hasn't been added yet
+    # Append the promotion marker if it is missing from a promoting move.
     if promote and '成' not in move_text:
         move_text += '成'
 
@@ -163,8 +167,22 @@ def get_move_text(move: Tuple[Tuple[int, int], Tuple[int, int], bool]) -> str:
 def main() -> None:
     args = parse_args()
 
+    # Join the whitespace-separated SFEN string and split it into fields
+    sfen_fields = ' '.join(args.sfen).split()
+
+    # Remove a leading `position` and `sfen`
+    if sfen_fields[:1] == ['position']:
+        sfen_fields = sfen_fields[1:]
+
+    if sfen_fields[:1] == ['sfen']:
+        sfen_fields = sfen_fields[1:]
+
+    # Treat an omitted move number as the first move
+    if len(sfen_fields) == 3:
+        sfen_fields.append('1')
+
     # Create the board from SFEN string
-    board = Board(args.sfen)
+    board = Board(' '.join(sfen_fields))
 
     # Execute PN search to get checkmate moves
     search = PnSearch(nodes=args.nodes)

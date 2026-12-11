@@ -1,74 +1,79 @@
 #include "InferenceModel.h"
 
+#include <torch/torch.h>
+
+#include <algorithm>
+#include <charconv>
+#include <limits>
+#include <stdexcept>
+
 #ifdef USE_TORCH_TENSORRT
 #include <torch_tensorrt/logging.h>
+
+#include <optional>
+#include <shared_mutex>
 #endif
 
 #include "Config.h"
 
 namespace deepshogi {
 
-/**
- * Determines whether the specified file is a TensorRT model file.
- * TensorRT model files contain specific marker strings, so the function
- * checks whether any of those markers are present in the file.
- * Always returns false when TensorRT is not supported.
- * @param filename File name
- * @return True if the file is a TensorRT model file
- */
-static bool isTensorRTModelFile(const std::string& filename) {
 #ifdef USE_TORCH_TENSORRT
-  const std::vector<std::string> trt_markers = {
-      "__torch__.torch.classes.tensorrt.Engine",
-      "torch.classes.tensorrt.Engine",
-      "ops.tensorrt.execute_engine",
-      "tensorrt::execute_engine",
-      "torch_tensorrt",
-      "_trt_engine",
-  };
+namespace {
 
-  // Open the file in binary mode and read its contents as a string
-  std::ifstream ifs(filename, std::ios::binary);
+// Prevent conflicts between temporary log-level changes and inference or release that use
+// the shared logger.
+std::shared_mutex tensor_rt_mutex;
 
-  if (!ifs) {
-    throw std::runtime_error("failed to open model file: " + filename);
-  }
-
-  std::string data(
-      (std::istreambuf_iterator<char>(ifs)),
-      std::istreambuf_iterator<char>());
-
-  // Check whether any of the marker strings are present in the file
-  for (const auto& marker : trt_markers) {
-    if (data.find(marker) != std::string::npos) {
-      return true;
+/**
+ * Report only errors and above while loading a TensorRT model and restore the log level on exit.
+ */
+class ScopedTensorRTLoadLogging {
+ public:
+  /**
+   * Save the original log level and suppress warnings if they are configured to be reported.
+   */
+  ScopedTensorRTLoadLogging()
+      : _previousLevel(torch_tensorrt::logging::get_reportable_log_level()) {
+    if (_previousLevel > torch_tensorrt::logging::Level::kERROR) {
+      torch_tensorrt::logging::set_reportable_log_level(torch_tensorrt::logging::Level::kERROR);
     }
   }
 
+  /**
+   * Restore the temporarily changed log level regardless of whether loading succeeded.
+   */
+  ~ScopedTensorRTLoadLogging() {
+    if (_previousLevel > torch_tensorrt::logging::Level::kERROR) {
+      torch_tensorrt::logging::set_reportable_log_level(_previousLevel);
+    }
+  }
+
+  // Limit the responsibility for restoring the log level to the scope that created the guard.
+  ScopedTensorRTLoadLogging(const ScopedTensorRTLoadLogging&) = delete;
+  ScopedTensorRTLoadLogging& operator=(const ScopedTensorRTLoadLogging&) = delete;
+
+ private:
+  // Shared logger setting immediately before loading.
+  const torch_tensorrt::logging::Level _previousLevel;
+};
+
+}  // namespace
 #endif
 
-  return false;
-}
-
 /**
- * Returns the list of available GPU indices.
- * @return List of GPU indices
+ * Returns the list of available CPU and GPU indices.
+ * @return List containing -1 for the CPU and the available GPU indices
  */
 std::vector<std::int32_t> InferenceModel::getAvailableGPUs() {
-  // List of available GPU indices
-  // By default, includes -1 which indicates CPU computation
+  // As in the existing class, always include the CPU and add CUDA/ROCm or MPS GPU indices.
   std::vector<std::int32_t> device_ids{-1};
 
-  // Add all GPU indices if CUDA is available
   if (torch::cuda::is_available()) {
-    int32_t gpu_count = torch::cuda::device_count();
-
-    for (int32_t i = 0; i < gpu_count; ++i) {
+    for (int32_t i = 0; i < torch::cuda::device_count(); i++) {
       device_ids.push_back(i);
     }
-  }
-  // Add GPU index 0 if MPS is available
-  else if (torch::mps::is_available()) {
+  } else if (torch::mps::is_available()) {
     device_ids.push_back(0);
   }
 
@@ -76,185 +81,312 @@ std::vector<std::int32_t> InferenceModel::getAvailableGPUs() {
 }
 
 /**
- * Returns the device available in the current execution environment.
- * @param gpu GPU index
+ * Resolve the execution device with the same rules as the former TorchScript implementation.
+ * @param gpu Negative for the CPU, otherwise the GPU index
+ * @return Specified execution device
+ * @throws std::invalid_argument If the specified GPU is not available
  */
-at::Device InferenceModel::getDevice(int32_t gpu) {
-  // Use CPU if the GPU index is negative
+at::Device InferenceModel::getSuitableDevice(int32_t gpu) {
+  // Keep public API compatibility and resolve negative values as the CPU.
   if (gpu < 0) {
     return at::Device(at::kCPU);
   }
 
-  // Use CUDA if it is available
+  // ROCm also uses the same device name and API as CUDA.
   if (torch::cuda::is_available() && gpu < torch::cuda::device_count()) {
     return at::Device(at::kCUDA, gpu);
   }
 
-  // Use MPS if it is available
+  // Specify the MPS index explicitly so that it can be compared with output tensor devices.
   if (torch::mps::is_available() && gpu == 0) {
-    return at::Device(at::kMPS);
+    return at::Device(at::kMPS, 0);
   }
 
-  // Otherwise throw an exception
-  throw std::runtime_error("Specified GPU device is not available.");
+  throw std::invalid_argument("Specified GPU device is not available.");
 }
 
 /**
- * Returns the scalar type available in the current execution environment.
- * @param gpu GPU index
- * @param fp16 True to compute with 16-bit precision
- * @return Scalar type
+ * Returns the recommended precision for compatibility with the existing API.
+ * Returns FP32 on the CPU, but the PT2 execution precision is determined from the metadata.
+ * @param gpu Negative for the CPU, otherwise the GPU index
+ * @param fp16 True to use FP16 on the GPU
+ * @return Scalar type selected with the same rules as the former TorchScript implementation
  */
-at::ScalarType InferenceModel::getScalarType(int32_t gpu, bool fp16) {
-  // Use Half precision when computing with CUDA and fp16 is enabled
-  if (torch::cuda::is_available() && gpu >= 0 && fp16) {
+at::ScalarType InferenceModel::getSuitableScalarType(int32_t gpu, bool fp16) {
+  // This compatibility helper returns the same values as before and does not decide PT2 inputs.
+  if (fp16 && ((torch::cuda::is_available() && gpu >= 0) ||
+               (torch::mps::is_available() && gpu == 0))) {
     return at::kHalf;
   }
-  // Use Half precision when computing with MPS and fp16 is enabled
-  else if (torch::mps::is_available() && gpu == 0 && fp16) {
-    return at::kHalf;
-  }
-  // Otherwise use Float32
-  else {
-    return at::kFloat;
-  }
+
+  return at::kFloat;
 }
 
 /**
- * Creates a model object.
- * Specifying -1 for the GPU index creates an object that computes on the CPU.
- * @param filename Path to the model file
- * @param gpu GPU index
- * @param fp16 True to compute with 16-bit precision
- * @param deterministic True to make computation results reproducible
+ * Returns a required metadata value, detecting missing entries and empty strings.
+ * @param metadata Metadata obtained from the PT2 package
+ * @param key Name of the required entry
+ * @return Nonempty value of the specified entry
+ * @throws std::invalid_argument If the specified entry is missing or empty
+ */
+std::string InferenceModel::getMetadataValue(
+    const std::unordered_map<std::string, std::string>& metadata, const std::string& key) {
+  // Reject models with unknown compile conditions instead of filling in missing defaults.
+  const auto item = metadata.find(key);
+
+  if (item == metadata.end() || item->second.empty()) {
+    throw std::invalid_argument("Missing PT2 metadata: " + key);
+  }
+
+  return item->second;
+}
+
+/**
+ * Validates the stored execution conditions and loads the PT2 package.
+ * @param filename Path to the PT2 package created by compile.py
+ * @param gpu Negative for the CPU, otherwise a GPU index on the same runtime platform
+ * @param fp16 True if the model is FP16, false if it is FP32
+ * @param deterministic True to use the same CuDNN reproducibility settings as before
+ * @throws std::invalid_argument If execution conditions or metadata are invalid or mismatched
+ * @throws c10::Error If the package or runtime libraries cannot be loaded
  */
 InferenceModel::InferenceModel(
     std::string filename, int32_t gpu, bool fp16, bool deterministic)
-    : _ioMutex(),
-      _computeMutex(),
-      _device(InferenceModel::getDevice(gpu)),
-      _dtype(InferenceModel::getScalarType(gpu, fp16)),
+    : _computeMutex(),
+      _model(nullptr, LoaderDeleter{}),
+      _device(getSuitableDevice(gpu)),
+      _dtype(fp16 ? at::kHalf : at::kFloat),
+      _batchSize(0),
       _bitShift(),
-      _cpu(gpu < 0) {
-  // Configure CuDNN settings when using CUDA
-  if (_device.is_cuda()) {
-    torch::globalContext().setUserEnabledCuDNN(true);
+      _cpuBitShift() {
+  // Protect the shared area used by JSON loading in PyTorch 2.11 and the shared CuDNN settings.
+  static std::mutex initialization_mutex;
+  std::lock_guard<std::mutex> initialization_lock(initialization_mutex);
+  c10::InferenceMode inference_guard;
+  torch::DeviceGuard device_guard(_device);
 
-    if (deterministic) {
-      torch::globalContext().setBenchmarkCuDNN(false);
-      torch::globalContext().setDeterministicCuDNN(true);
-    } else {
-      torch::globalContext().setBenchmarkCuDNN(true);
-      torch::globalContext().setDeterministicCuDNN(false);
+  // Read the stored conditions before loading the model and check the format and version.
+  using Loader = torch::inductor::AOTIModelPackageLoader;
+  const auto metadata = Loader::load_metadata_from_package(filename, "model");
+  const auto backend = getMetadataValue(metadata, "backend");
+
+  if (getMetadataValue(metadata, "schema_version") != "1" ||
+      (backend != "aoti" && backend != "tensorrt")) {
+    throw std::invalid_argument("Unsupported PT2 metadata schema or backend.");
+  }
+
+  // The CPU/GPU type is fixed in the model, and it is not moved after loading.
+  const auto device_type = getMetadataValue(metadata, "device_type");
+
+  if (device_type != c10::DeviceTypeName(_device.type(), true) ||
+      getMetadataValue(metadata, "AOTI_DEVICE_KEY") != device_type) {
+    throw std::invalid_argument("PT2 device type does not match the requested device.");
+  }
+
+  // The fp16 argument is not a request to change precision; it is checked against the model.
+  if (getMetadataValue(metadata, "precision") != (fp16 ? "fp16" : "fp32") ||
+      getMetadataValue(metadata, "input_dtype") != (fp16 ? "float16" : "float32")) {
+    throw std::invalid_argument("PT2 precision does not match the requested precision.");
+  }
+
+  // Distinguish NVIDIA CUDA and AMD ROCm, which share the same cuda name.
+  std::string gpu_runtime;
+
+  if (_device.is_cuda()) {
+    gpu_runtime = at::hasHIP() ? "rocm" : "cuda";
+  } else if (_device.is_mps()) {
+    gpu_runtime = "metal";
+  }
+
+  if ((!gpu_runtime.empty() && getMetadataValue(metadata, "gpu_runtime") != gpu_runtime) ||
+      (gpu_runtime.empty() && metadata.count("gpu_runtime") != 0) ||
+      (backend == "tensorrt" && gpu_runtime != "cuda")) {
+    throw std::invalid_argument("PT2 GPU runtime does not match the execution environment.");
+  }
+
+  // Parse the fixed batch strictly as an integer and limit it to the existing buffer range.
+  const auto batch_text = getMetadataValue(metadata, "batch_size");
+  const auto parsed = std::from_chars(
+      batch_text.data(), batch_text.data() + batch_text.size(), _batchSize);
+  const int32_t buffer_width =
+      std::max({MODEL_INPUT_PACK_SIZE, MODEL_OUTPUT_PACK_SIZE, MODEL_OUTPUT_SIZE});
+
+  if (parsed.ec != std::errc() || parsed.ptr != batch_text.data() + batch_text.size() ||
+      _batchSize < 1 || _batchSize > std::numeric_limits<int32_t>::max() / buffer_width) {
+    throw std::invalid_argument("Invalid PT2 fixed batch size.");
+  }
+
+  // Do not rewrite CuDNN settings applied before the game when loading a model during inference.
+  if (_device.is_cuda()) {
+    auto& context = torch::globalContext();
+    if (!context.userEnabledCuDNN()) {
+      context.setUserEnabledCuDNN(true);
+    }
+
+    const bool benchmark = !deterministic;
+    if (context.benchmarkCuDNN() != benchmark) {
+      context.setBenchmarkCuDNN(benchmark);
+    }
+
+    if (context.deterministicCuDNN() != deterministic) {
+      context.setDeterministicCuDNN(deterministic);
     }
   }
 
+  // Create the loader in the normal synchronized mode and place constants and run state on the
+  // specified GPU.
+  const c10::DeviceIndex device_index = _device.is_cuda() ? _device.index() : -1;
+
+  {
 #ifdef USE_TORCH_TENSORRT
-  // Set the TensorRT log level to error
-  torch_tensorrt::logging::set_reportable_log_level(
-      torch_tensorrt::logging::Level::kERROR);
+    // Serialize TensorRT loading and restore the log level before releasing the lock.
+    _model.get_deleter().usesTensorRT = backend == "tensorrt";
+    std::unique_lock<std::shared_mutex> runtime_lock(tensor_rt_mutex, std::defer_lock);
+    std::optional<ScopedTensorRTLoadLogging> logging_guard;
+
+    if (_model.get_deleter().usesTensorRT) {
+      runtime_lock.lock();
+      logging_guard.emplace();
+    }
 #endif
 
-  // Load the model and set the execution device and data type
-  // The loading method differs between TensorRT model files and other model files,
-  // so check the file contents and switch the loading method accordingly.
-  // The `isTensorRTModelFile` function always returns false when TensorRT is not supported.
-  if (isTensorRTModelFile(filename)) {
-    _model = torch::jit::load(filename, _device);
-    _model.eval();
-  } else {
-    _model = torch::jit::load(filename);
-    _model.to(_device, _dtype);
-    _model.eval();
+    _model.reset(new Loader(filename, "model", false, 1, device_index));
   }
 
-  // Create the bit-shift tensor and transfer it to the execution device
-  _bitShift = torch::arange(0, 32, torch::TensorOptions().dtype(torch::kInt32));
-  _bitShift = _bitShift.to(_device);
+  // After restoring the log settings, create the tensors used to unpack board inputs and output
+  // masks. Output masks are also unpacked on the CPU, so create a CPU tensor as well.
+  _cpuBitShift = torch::arange(0, 32, torch::TensorOptions().dtype(torch::kInt32));
+  _bitShift = _cpuBitShift.to(_device);
 }
 
 /**
- * Runs inference.
- * @param inputs Input data
- * @param masks Output data mask
- * @param outputs Output data
- * @param size Number of evaluation data items
+ * Unpacks the packed inputs and runs inference, splitting and padding to the fixed batch.
+ * @param inputs Array containing size rows of packed board inputs
+ * @param masks Array containing size rows of packed output masks
+ * @param outputs Array receiving size rows of FP32 outputs, with zeros outside the mask
+ * @param size Number of evaluations, at least zero; zero returns without accessing the arrays
+ * @throws std::runtime_error If the model returns no output
  */
 void InferenceModel::forward(int32_t* inputs, int32_t* masks, float* outputs, int32_t size) {
-  c10::InferenceMode guard;
-  torch::Tensor in_data;
-  torch::Tensor out_data;
+  // Prioritize execution speed and do not validate the arguments.
+  // Return for empty inputs without acquiring the lock.
+  if (size == 0) {
+    return;
+  }
 
-  // Convert input data and output mask to tensors
-  torch::Tensor in_values = torch::from_blob(
-      inputs, size * MODEL_INPUT_PACK_SIZE,
-      torch::TensorOptions().dtype(torch::kInt32));
-  in_values = in_values.reshape({size, MODEL_INPUT_PACK_SIZE});
+  // Do not use the same loader concurrently, and protect it until GPU outputs reach the CPU.
+  std::lock_guard<std::mutex> compute_lock(_computeMutex);
 
-  torch::Tensor out_masks = torch::from_blob(
-      masks, size * MODEL_OUTPUT_PACK_SIZE,
-      torch::TensorOptions().dtype(torch::kInt32));
-  out_masks = out_masks.reshape({size, MODEL_OUTPUT_PACK_SIZE});
+#ifdef USE_TORCH_TENSORRT
+  // Allow inferences to run in parallel and wait for log-setting changes by other model loads.
+  std::shared_lock<std::shared_mutex> runtime_lock(tensor_rt_mutex, std::defer_lock);
 
-  // Transfer input data and output mask to the execution device
-  {
-    std::lock_guard<std::mutex> ioLock(_ioMutex);
+  if (_model.get_deleter().usesTensorRT) {
+    runtime_lock.lock();
+  }
+#endif
+
+  c10::InferenceMode inference_guard;
+  torch::DeviceGuard device_guard(_device);
+  const auto packed_options = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU);
+
+  // Split when size exceeds the fixed batch, using a wide integer type for pointer arithmetic.
+  for (int64_t offset = 0; offset < size; offset += _batchSize) {
+    const int64_t count = std::min<int64_t>(_batchSize, static_cast<int64_t>(size) - offset);
+    const auto input_values = torch::from_blob(
+        inputs + offset * MODEL_INPUT_PACK_SIZE, {count, MODEL_INPUT_PACK_SIZE}, packed_options);
+    auto in_values = torch::empty({_batchSize, MODEL_INPUT_PACK_SIZE}, packed_options);
+
+    in_values.narrow(0, 0, count).copy_(input_values);
+
+    // Fill missing rows with the first actual input row so the model never sees uninitialized
+    // boards.
+    if (count < _batchSize) {
+      in_values.narrow(0, count, _batchSize - count)
+          .copy_(input_values.narrow(0, 0, 1).expand({_batchSize - count, MODEL_INPUT_PACK_SIZE}));
+    }
+
+    // Outputs of padded rows are not used, so transfer only the masks of the actual rows.
+    const auto mask_values = torch::from_blob(
+        masks + offset * MODEL_OUTPUT_PACK_SIZE, {count, MODEL_OUTPUT_PACK_SIZE}, packed_options);
+
     in_values = in_values.to(_device);
-    out_masks = out_masks.to(_device);
+    auto out_masks = mask_values.to(_device);
+
+    // Unpack the masks used to write back to the output array on the CPU for the actual rows.
+    // They use the same expression as on the device, so the order matches masked_select.
+    auto cpu_masks = torch::bitwise_right_shift(mask_values.unsqueeze(2), _cpuBitShift);
+    cpu_masks = torch::bitwise_and(cpu_masks, 1).reshape({count, -1});
+    cpu_masks = cpu_masks.narrow(1, 0, MODEL_OUTPUT_SIZE).to(torch::kBool).reshape({-1});
+
+    // Unpack and slice the elements except the trailing real values, then convert them to the
+    // model's input precision.
+    auto unpacked = torch::bitwise_right_shift(
+        in_values.narrow(1, 0, MODEL_INPUT_PACK_SIZE - MODEL_INPUT_VALUE_NUM).unsqueeze(2),
+        _bitShift);
+
+    unpacked = torch::bitwise_and(unpacked, 1).reshape({_batchSize, -1});
+
+    // With batch 1, contiguous() alone does not change the leading stride, so allocate anew.
+    auto in_data = torch::empty(
+        {_batchSize, MODEL_INPUT_SIZE}, torch::TensorOptions().dtype(_dtype).device(_device));
+
+    in_data.copy_(unpacked.narrow(1, 0, MODEL_INPUT_SIZE));
+
+    // Normalize the trailing real values in FP32, convert them to the input precision, and
+    // store them from index 77 of the game information.
+    auto info_values = in_values.narrow(
+        1, MODEL_INPUT_PACK_SIZE - MODEL_INPUT_VALUE_NUM, MODEL_INPUT_VALUE_NUM);
+
+    info_values = (info_values.to(torch::kFloat32) / 0xfffff).to(_dtype);
+    in_data.slice(1, MODEL_INFO_OFFSET + 77, MODEL_INFO_OFFSET + 77 + MODEL_INPUT_VALUE_NUM)
+        .copy_(info_values);
+
+    // Unpack the output masks of the actual rows and limit them to the valid width.
+    out_masks = torch::bitwise_right_shift(out_masks.unsqueeze(2), _bitShift);
+    out_masks = torch::bitwise_and(out_masks, 1).reshape({count, -1});
+    out_masks = out_masks.narrow(1, 0, MODEL_OUTPUT_SIZE).to(torch::kBool).reshape({-1});
+
+    // Run AOTI and TensorRT through the common API, matching PT2's fixed shape and stride.
+    const auto result = _model->run({in_data});
+
+    // The shape and device are guaranteed by the metadata checks at load time, so only check
+    // that an output exists.
+    if (result.empty()) {
+      throw std::runtime_error("PT2 model returned no output.");
+    }
+
+    // Take only the actual rows and transfer only the masked values to the CPU.
+    // The unpacked masks already exist on the CPU, so they are not transferred from the device.
+    auto out_data = result[0].narrow(0, 0, count).reshape({-1});
+    out_data = out_data.masked_select(out_masks).to(torch::kCPU);
+
+    // Zero values outside the mask and expand the FP32 outputs into the caller's array.
+    auto out_values = torch::from_blob(
+        outputs + offset * MODEL_OUTPUT_SIZE, {count * MODEL_OUTPUT_SIZE},
+        torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCPU));
+
+    out_values.fill_(0.0f);
+    out_values.masked_scatter_(cpu_masks, out_data.to(torch::kFloat32));
   }
+}
 
-  // Run computation on the device
-  {
-    std::lock_guard<std::mutex> computeLock(_computeMutex);
+/**
+ * Releases the loader without conflicting with logger setting changes.
+ * @param loader PT2 loader to release
+ */
+void InferenceModel::LoaderDeleter::operator()(
+    torch::inductor::AOTIModelPackageLoader* loader) const {
+#ifdef USE_TORCH_TENSORRT
+  // Keep the original log settings while TensorRT release processing outputs logs.
+  std::shared_lock<std::shared_mutex> runtime_lock(tensor_rt_mutex, std::defer_lock);
 
-    // Input values are stored in bit representation (except the last three values)
-    // Bit-shift all values except the last three to convert them to 0 or 1
-    in_data = torch::bitwise_right_shift(
-        in_values.narrow(1, 0, MODEL_INPUT_PACK_SIZE - 3).unsqueeze(2), _bitShift);
-    in_data = torch::bitwise_and(in_data, 1);
-    in_data = in_data.reshape({size, -1});
-    in_data = in_data.narrow(1, 0, MODEL_INPUT_SIZE);
-    in_data = in_data.to(_dtype);
-
-    // The last three values are stored scaled from the range [0, 1] to [0, 0xfffff]
-    // Normalize the last three values back to the range [0, 1] and store them at the end of the input data
-    in_values = in_values.narrow(1, MODEL_INPUT_PACK_SIZE - 3, 3);
-    in_values = in_values.to(torch::kFloat32) / 0xfffff;
-    in_values = in_values.to(_dtype);
-    in_data.slice(1, MODEL_INPUT_SIZE - 3, MODEL_INPUT_SIZE).copy_(in_values);
-
-    // Each output mask value is stored in bit representation
-    // Bit-shift to convert them to 0 or 1
-    out_masks = torch::bitwise_right_shift(
-        out_masks.unsqueeze(2), _bitShift);
-    out_masks = torch::bitwise_and(out_masks, 1);
-    out_masks = out_masks.reshape({size, -1});
-    out_masks = out_masks.narrow(1, 0, MODEL_OUTPUT_SIZE);
-    out_masks = out_masks.to(torch::kBool);
-
-    // Run the model and obtain the output data
-    out_data = _model.forward({in_data}).toTensor();
-
-    // Apply mask compression to the output data
-    out_data = out_data.reshape({-1});
-    out_masks = out_masks.reshape({-1});
-    out_data = out_data.masked_select(out_masks);
+  if (usesTensorRT) {
+    runtime_lock.lock();
   }
+#endif
 
-  // Transfer output data and output mask to CPU
-  {
-    std::lock_guard<std::mutex> ioLock(_ioMutex);
-    out_data = out_data.to(torch::kCPU);
-    out_masks = out_masks.to(torch::kCPU);
-  }
-
-  // Expand the output data into the output array using the mask
-  torch::Tensor out_values = torch::from_blob(
-      outputs, size * MODEL_OUTPUT_SIZE,
-      torch::TensorOptions().dtype(torch::kFloat32));
-
-  out_values.fill_(0.0f);
-  out_values.masked_scatter_(out_masks, out_data.to(torch::kFloat32));
+  delete loader;
 }
 
 }  // namespace deepshogi
