@@ -329,7 +329,7 @@ python src/predict.py b10c512-1000.ep lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/
 Use the `--gpus` option to specify the GPU IDs to use (comma-separated for multiple GPUs, -1 for the CPU).
 
 ## Model Specification
-The specification of the inputs and outputs of the deep learning model used by Gokaku is described in [docs/model_spec_en.md](docs/model_spec_en.md).
+The specification of the inputs and outputs of the deep learning model used by Gokaku is described in [doc/model_spec_en.md](doc/model_spec_en.md).
 The model takes board information (83x9x9) and game information (93) as seen from the side to move.
 The model outputs move probabilities (Policy), the opponent's next move probabilities (Reply), and the winning rate, the number of moves until the end of the game, and the reason for the end of the game (Value).
 
