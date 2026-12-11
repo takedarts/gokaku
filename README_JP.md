@@ -3,7 +3,8 @@
 
 ## 概要
 Gokakuはランダム着手の棋譜からの深層強化学習を用いて作成されたコンピュータ将棋プログラムです。
-Gokakuの深層学習モデルはNested-Bottleneck構造のConvolutionやMulti-Head Attentionを含んでおり、盤面全体の状況を効率よく把握できる構造となっています。
+Gokakuの深層学習モデルは盤面の81マスをそれぞれトークンとして扱うTransformer構造となっています。
+各ブロックは学習可能な2次元Rotary Positional Encodingを用いたMulti-Head Self-AttentionとDepthwise Convolutionを含むMLPで構成されており、盤面全体の状況と駒同士の局所的な関係を効率よく把握できる構造となっています。
 また、Gokakuの強化学習手順はKatagoやGumbel AlphaZeroを参考にして設計されており、効率よく多くのパターンを学習できるように設計されています。
 
 Gokakuはコンピュータ囲碁プログラム[Maru](https://github.com/takedarts/maru)の兄弟プログラムです。

@@ -3,7 +3,8 @@
 
 ## Overview
 Gokaku is a computer Shogi program developed using deep reinforcement learning from randomly generated game records.
-The deep learning model of Gokaku incorporates nested-bottleneck convolutions and multi-head attention, enabling it to efficiently grasp the overall state of the board.
+The deep learning model of Gokaku is a Transformer that treats each of the 81 squares of the board as a token.
+Each block combines multi-head self-attention with learnable 2D rotary positional encoding and an MLP with depthwise convolution, enabling the model to efficiently grasp both the overall state of the board and the local relationships between pieces.
 Its reinforcement learning procedure is inspired by approaches used in Katago and Gumbel AlphaZero, allowing it to efficiently learn a wide range of patterns.
 
 Gokaku is a sibling program of the computer Go program [Maru](https://github.com/takedarts/maru).
