@@ -55,10 +55,19 @@ class InferenceProcessor {
 
   /**
    * Returns the evaluation value for the specified board.
+   * If output destinations are given, also returns the predicted moves remaining until the game
+   * ends and the predicted probability of each legal move.
    * @param board Board to evaluate
-   * @return Evaluation value
+   * @param remainingTurns Output for the predicted moves remaining until the game ends
+   *     (not output if nullptr)
+   * @param policies Output for the list of moves and their predicted probabilities
+   *     (not output if nullptr)
+   * @return Evaluation value from Black's perspective
    */
-  float predict(Board* board);
+  float predict(
+      Board* board,
+      float* remainingTurns = nullptr,
+      std::vector<std::pair<Move, float>>* policies = nullptr);
 
   /**
    * Runs inference synchronously.

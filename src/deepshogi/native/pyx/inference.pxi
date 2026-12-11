@@ -1,7 +1,8 @@
-from typing import List
+from typing import List, Tuple
 
 from libc.stdint cimport int32_t
 from libcpp.string cimport string
+from libcpp.utility cimport pair
 from libcpp.vector cimport vector
 
 import numpy
@@ -10,6 +11,7 @@ cimport numpy
 from deepshogi.config import MODEL_OUTPUT_PACK_SIZE, MODEL_OUTPUT_SIZE
 from deepshogi.validation import validate_device_ids, validate_inference_sizes
 from pyx.inference cimport InferenceModel, InferenceProcessor
+from pyx.move cimport Move
 
 
 cdef class NativeInferenceModel:
@@ -105,14 +107,27 @@ cdef class NativeInferenceProcessor:
         with nogil:
             del self.processor
 
-    def predict(self, board: NativeBoard) -> float:# type: ignore
+    def predict(
+        self, board: NativeBoard, # type: ignore
+    ) -> Tuple[float, float, List[Tuple[int, float]]]:
         '''Runs inference on the given board.
         Args:
             board (NativeBoard): Board object
         Returns:
-            float: Evaluation value
+            Tuple[float, float, List[Tuple[int, float]]]:
+                Evaluation value from Black's perspective, predicted moves remaining until the
+                game ends, and a list of move codes with their predicted probabilities
         '''
-        return self.processor.predict(board.board)
+        cdef float value = 0.0
+        cdef float remaining_turns = 0.0
+        cdef vector[pair[Move, float]] policies
+
+        # Get the evaluation value, the predicted moves remaining until the game ends,
+        # and the predicted probability of each legal move
+        value = self.processor.predict(board.board, &remaining_turns, &policies)
+
+        return value, remaining_turns, [
+            (policies[i].first.getValue(), policies[i].second) for i in range(policies.size())]
 
     def execute(self, inputs: numpy.ndarray) -> numpy.ndarray:
         '''Runs inference.

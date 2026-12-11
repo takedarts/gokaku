@@ -76,7 +76,7 @@ class InferenceTest(unittest.TestCase):
             for index in (0, 0, 2, 2, 3, 3):
                 board = boards[index]
                 self.assertAlmostEqual(
-                    processor.native.predict(board.native),
+                    processor.native.predict(board.native)[0],
                     float(values[index]) * board.get_color(), places=5)
             self.assertGreater(processor.get_cache_hit_rate(), 0.0)
 

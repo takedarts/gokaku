@@ -172,10 +172,17 @@ void InferenceProcessor::submit(
 
 /**
  * Returns the evaluation value for the specified board.
+ * If output destinations are given, also returns the predicted moves remaining until the game
+ * ends and the predicted probability of each legal move.
  * @param board Board to evaluate
- * @return Evaluation value
+ * @param remainingTurns Output for the predicted moves remaining until the game ends
+ *     (not output if nullptr)
+ * @param policies Output for the list of moves and their predicted probabilities
+ *     (not output if nullptr)
+ * @return Evaluation value from Black's perspective
  */
-float InferenceProcessor::predict(Board* board) {
+float InferenceProcessor::predict(
+    Board* board, float* remainingTurns, std::vector<std::pair<Move, float>>* policies) {
   // Create a temporary node.
   MctsManager manager(MctsParameter(0.0f, 1.0f, 18200.0f, 0.0f));
   MctsNode node(&manager);
@@ -200,6 +207,19 @@ float InferenceProcessor::predict(Board* board) {
   {
     std::unique_lock<std::mutex> lock(mutex);
     cv.wait(lock, [&finished]() { return finished; });
+  }
+
+  // Output the predicted moves remaining until the game ends if a destination is given
+  if (remainingTurns != nullptr) {
+    *remainingTurns = node.getRemainingTurns();
+  }
+
+  // Output the predicted probability of each legal move if a destination is given
+  if (policies != nullptr) {
+    float mcts_value = 0.0f;
+    float mcts_remaining_turns = 0.0f;
+
+    *policies = node.getPolicyMoves(mcts_value, mcts_remaining_turns);
   }
 
   return node.getNodeValue();

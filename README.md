@@ -2,17 +2,19 @@
 [English](./README.md) | [Japanese](./README_JP.md)
 
 ## Overview
-Gokaku is a computer Shogi program developed using deep reinforcement learning from randomly generated game records. The deep learning model of Gokaku incorporates nested-bottleneck convolutions and multi-head attention, enabling it to efficiently grasp the overall state of the board. Its reinforcement learning procedure is inspired by approaches used in Katago and Gumbel AlphaZero, allowing it to efficiently learn a wide range of patterns.
+Gokaku is a computer Shogi program developed using deep reinforcement learning from randomly generated game records.
+The deep learning model of Gokaku incorporates nested-bottleneck convolutions and multi-head attention, enabling it to efficiently grasp the overall state of the board.
+Its reinforcement learning procedure is inspired by approaches used in Katago and Gumbel AlphaZero, allowing it to efficiently learn a wide range of patterns.
 
-Gokaku is a sibling program of the computer Go program [Maru](https://github.com/takedarts/maru). Gokaku shares the same deep learning model architecture, search algorithm, and reinforcement learning methodology as Maru.
+Gokaku is a sibling program of the computer Go program [Maru](https://github.com/takedarts/maru).
+Gokaku shares the same deep learning model architecture, search algorithm, and reinforcement learning methodology as Maru.
 You can track Gokaku's playing strength improvements on [this page](https://takeda-lab.jp/gokaku/).
 
 A model file is required to run Gokaku.
 Gokaku runs an ExportedProgram model (`.ep`) or a PT2 package (`.pt2`) compiled from an ExportedProgram with `src/compile.py`.
 Model files are published on the [releases page](https://github.com/takedarts/gokaku/releases/tag/v2.4).
 
-**Note:** Gokaku version 2.4 changes the model specification, including its output format,
-so models from Gokaku version 2.3 or earlier cannot be used.
+**Note:** Gokaku version 2.4 changes the model specification, including its output format, so models from Gokaku version 2.3 or earlier cannot be used.
 
 ## How to Run
 Gokaku can be run using one of the following methods:
@@ -124,7 +126,8 @@ python src/compile.py <exported-program-file> <pt2-file>
 ```
 
 The backend is selected with the `--backend` option (`aoti` or `tensorrt`).
-By default, AOTInductor (`aoti`) is used. `tensorrt` requires Torch-TensorRT on Linux with an NVIDIA CUDA GPU.
+By default, AOTInductor (`aoti`) is used.
+`tensorrt` requires Torch-TensorRT on Linux with an NVIDIA CUDA GPU.
 The target device is selected with the `--gpu` option (`-1` for the CPU); by default, CUDA/ROCm GPU 0, MPS GPU 0, or the CPU is used in this order.
 The device type, GPU runtime, precision, and batch size are stored in the PT2 package, and `src/run.py` reads them when loading the model, so you do not need to specify them when launching Gokaku.
 A PT2 package can only be used on the same kind of device and runtime as the one it was compiled for.
@@ -250,9 +253,12 @@ When running the startup script `src/run.py`, you can specify the following opti
   - A checkmate is found.
   - The time limit specified by `--timelimit` is reached.
 - Search ends early when the most visited child exceeds 60% of the target specified by `--visits`.
-- With `--extends N`, search can continue up to N more times when the selected move's win probability is strictly between 5% and 95% and another candidate has at least two thirds of its visits. Each extension increases the target visits by half the original requested value. No extension is performed when less than one second remains.
+- With `--extends N`, search can continue up to N more times when the selected move's win probability is strictly between 5% and 95% and another candidate has at least two thirds of its visits.
+  Each extension increases the target visits by half the original requested value.
+  No extension is performed when less than one second remains.
 - The search tree is reused after moves.
-- When the remaining time is given by `go`, a safety margin is subtracted from the thinking time: 2 seconds if byoyomi is at least 2 seconds, otherwise 10 seconds.
+- When the remaining time is given by `go`, a safety margin is subtracted from the thinking time.
+  The margin is 2 seconds if byoyomi is at least 2 seconds, otherwise 10 seconds.
 
 ## Execution Examples
 To start Gokaku using the model file `b10c512-1000.ep`, run the following command:
@@ -275,6 +281,57 @@ MYPYPATH=src python -m mypy --explicit-package-bases src
 The tests generate and compile a small model, so no trained model or GPU is required (CMake and a C++ compiler are required).
 The C++ tests are built with CMake and run as part of the Python tests.
 See [src/tests/README.md](src/tests/README.md) for details.
+
+## Other Scripts
+
+### `src/pnsolver.py`
+`src/pnsolver.py` is a script that searches for a checkmate sequence in a given position using PN search (Proof-Number Search).
+It does not use a model file.
+Specify the position as an SFEN string (board, side to move, hand pieces, and move number) as the argument.
+A leading `position sfen` or `sfen` and the trailing move number can be omitted.
+The quotes around the SFEN string can be omitted.
+```
+python src/pnsolver.py "<sfen>"
+```
+
+If a checkmate sequence is found, the script displays its length and the moves in USI format.
+With the `--japanese` option, the moves are displayed in Japanese notation.
+```
+% python src/pnsolver.py "8k/9/8P/9/9/9/9/9/K8 b G 1"
+Found checkmate move: length=1
+G*1b
+% python src/pnsolver.py --japanese "8k/9/8P/9/9/9/9/9/K8 b G 1"
+1手詰めの手が見つかりました。
+１二金
+```
+
+| Option        | Description                                | Default Value |
+|---------------|--------------------------------------------|---------------|
+| `--depth <N>` | Maximum depth of the searched sequence     | 31            |
+| `--nodes <N>` | Maximum number of search nodes             | 100,000       |
+| `--japanese`  | Display the moves in Japanese notation     | False         |
+
+### `src/predict.py`
+`src/predict.py` is a script that evaluates a given position using a model.
+Specify a model file (`.ep` or `.pt2`) and an SFEN string representing the position as the arguments.
+The quotes around the SFEN string can be omitted, as can a leading `position sfen` or `sfen` and the trailing move number.
+```
+python src/predict.py <model_file> <sfen>
+```
+
+The script displays the position, the next side to move, the evaluation value from Black's perspective (from -1 to 1), the predicted number of moves until the end of the game, and the policy values of all legal moves.
+The policy values are normalized so that they sum to 1 over the legal moves, and the moves are displayed in USI format in descending order of probability.
+The following example evaluates the initial position of an even game:
+```
+python src/predict.py b10c512-1000.ep lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1
+```
+
+Use the `--gpus` option to specify the GPU IDs to use (comma-separated for multiple GPUs, -1 for the CPU).
+
+## Model Specification
+The specification of the inputs and outputs of the deep learning model used by Gokaku is described in [docs/model_spec_en.md](docs/model_spec_en.md).
+The model takes board information (83x9x9) and game information (93) as seen from the side to move.
+The model outputs move probabilities (Policy), the opponent's next move probabilities (Reply), and the winning rate, the number of moves until the end of the game, and the reason for the end of the game (Value).
 
 ## License
 Starting with Gokaku version 2.2, the license has been changed to the MIT License.

@@ -599,7 +599,7 @@ with tempfile.TemporaryDirectory() as directory:
 
 # After the failures, create, run, and destroy multiple executors in the same process.
 processor = NativeInferenceProcessor(model_path, [-1, -1], False, True, 1, 1, 0)
-assert math.isfinite(processor.predict(Board().native))
+assert math.isfinite(processor.predict(Board().native)[0])
 del processor
 '''
         result = subprocess.run(
@@ -634,7 +634,7 @@ del processor
                     }
                     with self.subTest(settings=settings):
                         inference = NativeInferenceProcessor(str(self.model_path), **settings)
-                        self.assertTrue(math.isfinite(inference.predict(Board().native)))
+                        self.assertTrue(math.isfinite(inference.predict(Board().native)[0]))
 
             # Reject invalid sizes and devices during initialization and join started workers.
             configurations: list[dict[str, Any]] = [

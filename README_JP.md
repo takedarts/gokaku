@@ -2,9 +2,12 @@
 [English](./README.md) | [Japanese](./README_JP.md)
 
 ## 概要
-Gokakuはランダム着手の棋譜からの深層強化学習を用いて作成されたコンピュータ将棋プログラムです。Gokakuの深層学習モデルはNested-Bottleneck構造のConvolutionやMulti-Head Attentionを含んでおり、盤面全体の状況を効率よく把握できる構造となっています。また、Gokakuの強化学習手順はKatagoやGumbel AlphaZeroを参考にして設計されており、効率よく多くのパターンを学習できるように設計されています。
+Gokakuはランダム着手の棋譜からの深層強化学習を用いて作成されたコンピュータ将棋プログラムです。
+Gokakuの深層学習モデルはNested-Bottleneck構造のConvolutionやMulti-Head Attentionを含んでおり、盤面全体の状況を効率よく把握できる構造となっています。
+また、Gokakuの強化学習手順はKatagoやGumbel AlphaZeroを参考にして設計されており、効率よく多くのパターンを学習できるように設計されています。
 
-Gokakuはコンピュータ囲碁プログラム[Maru](https://github.com/takedarts/maru)の兄弟プログラムです。Gokakuの深層学習モデル・探索アルゴリズム・強化学習手順はMaruと同じ手法を用いています。
+Gokakuはコンピュータ囲碁プログラム[Maru](https://github.com/takedarts/maru)の兄弟プログラムです。
+Gokakuの深層学習モデル・探索アルゴリズム・強化学習手順はMaruと同じ手法を用いています。
 棋力向上の経過は[こちらのページ](https://takeda-lab.jp/gokaku/)で確認できます。
 
 Gokakuを実行するためにはモデルファイルが必要です。
@@ -122,8 +125,10 @@ python src/compile.py <exported-program-file> <pt2-file>
 ```
 
 バックエンドはオプション`--backend`（`aoti`・`tensorrt`）で選択します。
-デフォルトはAOTInductor（`aoti`）です。`tensorrt`を使用するには、NVIDIA CUDAのGPUを搭載したLinux環境とTorch-TensorRTが必要です。
-コンパイル対象のデバイスはオプション`--gpu`で指定します（CPUは`-1`）。指定しない場合は、CUDA/ROCmのGPU 0、MPSのGPU 0、CPUの順に選択します。
+デフォルトはAOTInductor（`aoti`）です。
+`tensorrt`を使用するには、NVIDIA CUDAのGPUを搭載したLinux環境とTorch-TensorRTが必要です。
+コンパイル対象のデバイスはオプション`--gpu`で指定します（CPUは`-1`）。
+指定しない場合は、CUDA/ROCmのGPU 0、MPSのGPU 0、CPUの順に選択します。
 デバイスの種類・GPUランタイム・精度・バッチサイズはPT2パッケージに保存され、`src/run.py`はモデルの読み込み時にそれらを使用するため、Gokakuの起動時に指定する必要はありません。
 PT2パッケージは、コンパイルしたときと同じ種類のデバイスとランタイムでのみ使用できます。
 
@@ -247,9 +252,12 @@ CUDA版のDockerイメージで作成したPT2パッケージはCUDA版で、CPU
   - 詰みが発見された場合
   - `--timelimit`で指定された制限時間に達した場合
 - 最も多く訪問された子ノードの訪問数が`--visits`で指定された目標の60%を超えた場合は、探索を早期に終了します。
-- `--extends N`を指定すると、選択手の勝率が5%より大きく95%未満で、別候補の訪問数が選択手の2/3以上の場合に、最大N回再探索します。再探索ごとに目標訪問数を最初の指定値の半分ずつ増やします。制限時間が残り1秒未満となった場合は再探索を行いません。
+- `--extends N`を指定すると、選択手の勝率が5%より大きく95%未満で、別候補の訪問数が選択手の2/3以上の場合に、最大N回再探索します。
+  再探索ごとに目標訪問数を最初の指定値の半分ずつ増やします。
+  制限時間が残り1秒未満となった場合は再探索を行いません。
 - 探索木は着手後も再利用されます。
-- `go`で残り時間が指定された場合は、思考時間から余裕時間を差し引きます。余裕時間は秒読みが2秒以上なら2秒、それ以外は10秒です。
+- `go`で残り時間が指定された場合は、思考時間から余裕時間を差し引きます。
+  余裕時間は秒読みが2秒以上なら2秒、それ以外は10秒です。
 
 ## 実行例
 モデルファイル`b10c512-1000.ep`を使用してGokakuを起動する場合、以下のコマンドを実行します。
@@ -272,6 +280,57 @@ MYPYPATH=src python -m mypy --explicit-package-bases src
 テストは小さなモデルを生成・コンパイルして使用するため、学習済みモデルやGPUは不要です（CMakeとC++コンパイラは必要です）。
 C++のテストはCMakeでビルドされ、Pythonのテストの中で実行されます。
 詳しくは[src/tests/README.md](src/tests/README.md)を参照してください。
+
+## その他の実行ファイル
+
+### `src/pnsolver.py`
+`src/pnsolver.py`は、PN探索（Proof-Number Search）を使って指定局面の詰み手順を探索するスクリプトです。
+モデルファイルは使用しません。
+引数には局面をSFEN形式の文字列（盤面・手番・持ち駒・手数）で指定します。
+先頭の`position sfen`や`sfen`、末尾の手数は省略できます。
+SFEN文字列の引用符は省略できます。
+```
+python src/pnsolver.py "<sfen>"
+```
+
+詰み手順が見つかった場合は、手数と詰み手順をUSI形式で表示します。
+オプション`--japanese`を指定すると、詰み手順を日本語の棋譜形式で表示します。
+```
+% python src/pnsolver.py "8k/9/8P/9/9/9/9/9/K8 b G 1"
+Found checkmate move: length=1
+G*1b
+% python src/pnsolver.py --japanese "8k/9/8P/9/9/9/9/9/K8 b G 1"
+1手詰めの手が見つかりました。
+１二金
+```
+
+| オプション       | 説明                           | デフォルト値 |
+|------------------|--------------------------------|--------------|
+| `--depth <N>`    | 探索する手順の最大の深さ       | 31           |
+| `--nodes <N>`    | 探索ノード数の上限             | 100,000      |
+| `--japanese`     | 詰み手順を日本語の棋譜形式で表示 | False        |
+
+### `src/predict.py`
+`src/predict.py`は、モデルを使って指定局面を評価するスクリプトです。
+引数にはモデルファイル（`.ep`または`.pt2`）と、局面を表すSFEN形式の文字列を指定します。
+SFEN文字列の引用符は省略でき、先頭の`position sfen`や`sfen`、末尾の手数も省略できます。
+```
+python src/predict.py <model_file> <sfen>
+```
+
+実行すると、局面、次の手番、先手視点の評価値（-1から1）、終局までの予測手数、すべての合法手のPolicyの値が表示されたます。
+Policyの値は、合法手の合計が1になるように正規化され、着手確率が高い順にUSI形式で表示します。
+以下は平手の初期局面を評価する例です。
+```
+python src/predict.py b10c512-1000.ep lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1
+```
+
+オプション`--gpus`で使用するGPUのIDを指定できます（複数指定する場合はコンマ区切り・CPUは-1）。
+
+## モデルの仕様
+Gokakuが使用する深層学習モデルの入力値と出力値の仕様は[docs/model_spec_jp.md](docs/model_spec_jp.md)に記載しています。
+モデルには、盤面情報（83x9x9）とゲーム情報（93）を手番側から見た形で入力します。
+モデルは、着手確率（Policy）、次の相手の着手確率（Reply）、勝率・終局までの手数・終了理由（Value）を出力します。
 
 ## ライセンス
 Gokaku version 2.2から、ライセンスをMIT Licenseに変更しました。
