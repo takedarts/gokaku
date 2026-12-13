@@ -336,6 +336,7 @@ Use the `--gpus` option to specify the GPU IDs to use (comma-separated for multi
 The specification of the inputs and outputs of the deep learning model used by Gokaku is described in [doc/model_spec_en.md](doc/model_spec_en.md).
 The model takes board information (83x9x9) and game information (93) as seen from the side to move.
 The model outputs move probabilities (Policy), the opponent's next move probabilities (Reply), and the winning rate, the number of moves until the end of the game, and the reason for the end of the game (Value).
+The architecture of the deep learning model is described in [doc/model_arch_en.md](doc/model_arch_en.md).
 
 ## License
 Starting with Gokaku version 2.2, the license has been changed to the MIT License.

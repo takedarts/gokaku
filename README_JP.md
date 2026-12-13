@@ -335,6 +335,7 @@ python src/predict.py b10c512-1000.ep lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/
 Gokakuが使用する深層学習モデルの入力値と出力値の仕様は[doc/model_spec_jp.md](doc/model_spec_jp.md)に記載しています。
 モデルには、盤面情報（83x9x9）とゲーム情報（93）を手番側から見た形で入力します。
 モデルは、着手確率（Policy）、次の相手の着手確率（Reply）、勝率・終局までの手数・終了理由（Value）を出力します。
+深層学習モデルの構造の仕様は[doc/model_arch_jp.md](doc/model_arch_jp.md)に記載しています。
 
 ## ライセンス
 Gokaku version 2.2から、ライセンスをMIT Licenseに変更しました。
